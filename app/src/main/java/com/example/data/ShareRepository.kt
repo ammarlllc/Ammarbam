@@ -16,6 +16,7 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
@@ -49,6 +50,7 @@ import java.nio.channels.FileChannel
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -61,6 +63,7 @@ class ShareRepository(private val context: Context) {
   private object PrefKeys {
     val DEVICE_NAME = stringPreferencesKey("device_name")
     val TURBO_MODE = booleanPreferencesKey("turbo_mode")
+    val MOVIEBOX_TREE_URI = stringPreferencesKey("moviebox_tree_uri")
   }
 
   private val historyFile: File
@@ -74,6 +77,9 @@ class ShareRepository(private val context: Context) {
   val turboModeFlow: Flow<Boolean> =
     context.settingsDataStore.data.map { prefs -> prefs[PrefKeys.TURBO_MODE] ?: true }
 
+  val movieBoxTreeUriFlow: Flow<String?> =
+    context.settingsDataStore.data.map { prefs -> prefs[PrefKeys.MOVIEBOX_TREE_URI] }
+
   suspend fun setDeviceName(name: String) {
     val fallback = (Build.MODEL ?: "FastShare Phone").ifBlank { "FastShare Phone" }
     val clean = name.trim().take(28).ifEmpty { fallback }
@@ -82,6 +88,24 @@ class ShareRepository(private val context: Context) {
 
   suspend fun setTurboMode(enabled: Boolean) {
     context.settingsDataStore.edit { it[PrefKeys.TURBO_MODE] = enabled }
+  }
+
+  suspend fun saveMovieBoxTreeUri(uri: Uri) {
+    try {
+      context.contentResolver.takePersistableUriPermission(
+        uri,
+        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+      )
+    } catch (_: Throwable) {}
+    context.settingsDataStore.edit { it[PrefKeys.MOVIEBOX_TREE_URI] = uri.toString() }
+  }
+
+  fun buildMovieBoxInitialUri(): Uri? {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      Uri.parse(
+        "content://com.android.externalstorage.documents/document/primary%3AAndroid%2Fdata%2Fcom.community.oneroom%2Ffiles%2FDownload"
+      )
+    } else null
   }
 
   fun publicAmmarshareDir(): File = File(Environment.getExternalStorageDirectory(), "Ammarshare")
@@ -238,9 +262,6 @@ class ShareRepository(private val context: Context) {
 
   suspend fun scanMovieBoxAndPublicMedia(): List<LocalMediaEntry> =
     withContext(Dispatchers.IO) {
-      val results = ArrayList<LocalMediaEntry>()
-      val seenPaths = HashSet<String>()
-
       val extRoot =
         try {
           Environment.getExternalStorageDirectory()
@@ -248,9 +269,21 @@ class ShareRepository(private val context: Context) {
           null
         }
 
+      val results = ArrayList<LocalMediaEntry>()
+      val seenPaths = HashSet<String>()
+      val seenNameSize = HashSet<String>()
+
+      // 1. Direct File-system scan: prioritizes MovieBox Download/d and Download/transfer paths
       if (extRoot != null && extRoot.exists()) {
         val scanTargets =
           listOf(
+            "MovieBox" to File(extRoot, "Android/data/com.community.oneroom/files/Download/d"),
+            "MovieBox Transfer" to
+              File(extRoot, "Android/data/com.community.oneroom/files/Download/transfer"),
+            "MovieBox" to File(extRoot, "Android/data/com.community.oneroom/files/Download"),
+            "MovieBox" to File("/storage/emulated/0/Android/data/com.community.oneroom/files/Download/d"),
+            "MovieBox Transfer" to
+              File("/storage/emulated/0/Android/data/com.community.oneroom/files/Download/transfer"),
             "MovieBox" to File(extRoot, "MovieBox"),
             "MovieBox" to File(extRoot, "Download/MovieBox"),
             "MovieBox" to File(extRoot, "Movies/MovieBox"),
@@ -260,99 +293,311 @@ class ShareRepository(private val context: Context) {
             "Ammarshare" to File(extRoot, "Ammarshare"),
             "Downloads" to File(extRoot, "Download"),
             "Movies" to File(extRoot, "Movies"),
+            "Pictures" to File(extRoot, "Pictures"),
+            "Camera" to File(extRoot, "DCIM/Camera"),
           )
 
-        for ((tag, dir) in scanTargets) {
-          if (!dir.exists() || !dir.isDirectory || !dir.canRead()) continue
-          walkLocalDirectory(
-            dir = dir,
-            sourceTag = tag,
-            depth = 0,
-            maxDepth = 4,
-            seenPaths = seenPaths,
-            out = results,
-          )
-        }
+        scanDirectoriesInto(scanTargets, seenPaths, seenNameSize, results)
       }
 
-      // Also include MediaStore recent videos/downloads when public files aren't directly listable
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      // 2. Persisted SAF MovieBox tree (unlocks Android/data/com.community.oneroom on Android 11+)
+      val savedSafTree =
         try {
-          val projection =
-            arrayOf(
-              MediaStore.Video.Media._ID,
-              MediaStore.Video.Media.DISPLAY_NAME,
-              MediaStore.Video.Media.SIZE,
-              MediaStore.Video.Media.MIME_TYPE,
-              MediaStore.Video.Media.DATA,
-              MediaStore.Video.Media.DATE_MODIFIED,
-            )
-          context.contentResolver
-            .query(
-              MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-              projection,
-              null,
-              null,
-              "${MediaStore.Video.Media.DATE_MODIFIED} DESC",
-            )
-            ?.use { cursor ->
-              val idCol = cursor.getColumnIndex(MediaStore.Video.Media._ID)
-              val nameCol = cursor.getColumnIndex(MediaStore.Video.Media.DISPLAY_NAME)
-              val sizeCol = cursor.getColumnIndex(MediaStore.Video.Media.SIZE)
-              val mimeCol = cursor.getColumnIndex(MediaStore.Video.Media.MIME_TYPE)
-              val dataCol = cursor.getColumnIndex(MediaStore.Video.Media.DATA)
-              val dateCol = cursor.getColumnIndex(MediaStore.Video.Media.DATE_MODIFIED)
-
-              var count = 0
-              while (cursor.moveToNext() && count < 120) {
-                val dataPath = if (dataCol >= 0) cursor.getString(dataCol) else null
-                if (dataPath.isNullOrBlank()) continue
-                val file = File(dataPath)
-                if (!file.exists() || !file.canRead() || !seenPaths.add(file.absolutePath)) continue
-
-                val lowerPath = dataPath.lowercase()
-                val sourceTag =
-                  when {
-                    lowerPath.contains("moviebox") -> "MovieBox"
-                    lowerPath.contains("ammarshare") -> "Ammarshare"
-                    lowerPath.contains("download") -> "Downloads"
-                    else -> "Videos"
-                  }
-                val name =
-                  if (nameCol >= 0) cursor.getString(nameCol) ?: file.name else file.name
-                val size = if (sizeCol >= 0) cursor.getLong(sizeCol) else file.length()
-                val mime =
-                  if (mimeCol >= 0) cursor.getString(mimeCol) ?: guessMimeType(name)
-                  else guessMimeType(name)
-                val modMs =
-                  if (dateCol >= 0) cursor.getLong(dateCol) * 1000L else file.lastModified()
-                val idNum = if (idCol >= 0) cursor.getLong(idCol) else count.toLong()
-                if (size < 4096L) continue
-
-                results.add(
-                  LocalMediaEntry(
-                    id = "ms_${idNum}_${file.absolutePath.hashCode()}",
-                    filePath = file.absolutePath,
-                    displayName = name,
-                    sizeBytes = size,
-                    mimeType = mime,
-                    category = ShareCategory.VIDEOS,
-                    sourceTag = sourceTag,
-                    modifiedMs = modMs,
-                  )
-                )
-                count++
-              }
-            }
+          movieBoxTreeUriFlow.first()
+        } catch (_: Throwable) {
+          null
+        }
+      if (!savedSafTree.isNullOrBlank()) {
+        try {
+          val treeUri = Uri.parse(savedSafTree)
+          val rootDoc = DocumentFile.fromTreeUri(context, treeUri)
+          if (rootDoc != null && rootDoc.exists()) {
+            walkMovieBoxDocumentTree(rootDoc, 0, 5, seenPaths, seenNameSize, results)
+          }
         } catch (_: Throwable) {}
       }
 
+      // 3. MediaStore Videos (works on Android 5 to 16, captures duration + fast thumbnail URI)
+      queryMediaStoreVideos(seenPaths, seenNameSize, results)
+
+      // 4. MediaStore Photos (populates Photos 3-column grid cleanly)
+      queryMediaStorePhotos(seenPaths, seenNameSize, results)
+
       results.sortedWith(
-        compareByDescending<LocalMediaEntry> { it.sourceTag == "MovieBox" }
+        compareByDescending<LocalMediaEntry> { it.sourceTag == "MovieBox Transfer" }
+          .thenByDescending { it.sourceTag == "MovieBox" }
           .thenByDescending { it.sourceTag == "Ammarshare" }
           .thenByDescending { it.modifiedMs }
       )
     }
+
+  fun scanDirectoriesInto(
+    scanTargets: List<Pair<String, File>>,
+    seenPaths: HashSet<String> = HashSet(),
+    seenNameSize: HashSet<String> = HashSet(),
+    results: MutableList<LocalMediaEntry> = ArrayList(),
+  ): List<LocalMediaEntry> {
+    for ((tag, dir) in scanTargets) {
+      if (!dir.exists() || !dir.isDirectory || !dir.canRead()) continue
+      walkLocalDirectory(
+        dir = dir,
+        sourceTag = tag,
+        depth = 0,
+        maxDepth = 5,
+        seenPaths = seenPaths,
+        seenNameSize = seenNameSize,
+        out = results,
+      )
+    }
+    return results
+  }
+
+  private fun queryMediaStoreVideos(
+    seenPaths: HashSet<String>,
+    seenNameSize: HashSet<String>,
+    results: MutableList<LocalMediaEntry>,
+  ) {
+    try {
+      val projection =
+        arrayOf(
+          MediaStore.Video.Media._ID,
+          MediaStore.Video.Media.DISPLAY_NAME,
+          MediaStore.Video.Media.SIZE,
+          MediaStore.Video.Media.MIME_TYPE,
+          MediaStore.Video.Media.DATA,
+          MediaStore.Video.Media.DATE_MODIFIED,
+          MediaStore.Video.Media.DURATION,
+        )
+      context.contentResolver
+        .query(
+          MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+          projection,
+          null,
+          null,
+          "${MediaStore.Video.Media.DATE_MODIFIED} DESC",
+        )
+        ?.use { cursor ->
+          val idCol = cursor.getColumnIndex(MediaStore.Video.Media._ID)
+          val nameCol = cursor.getColumnIndex(MediaStore.Video.Media.DISPLAY_NAME)
+          val sizeCol = cursor.getColumnIndex(MediaStore.Video.Media.SIZE)
+          val mimeCol = cursor.getColumnIndex(MediaStore.Video.Media.MIME_TYPE)
+          val dataCol = cursor.getColumnIndex(MediaStore.Video.Media.DATA)
+          val dateCol = cursor.getColumnIndex(MediaStore.Video.Media.DATE_MODIFIED)
+          val durCol = cursor.getColumnIndex(MediaStore.Video.Media.DURATION)
+
+          var count = 0
+          while (cursor.moveToNext() && count < 180) {
+            val idNum = if (idCol >= 0) cursor.getLong(idCol) else count.toLong()
+            val contentUri =
+              ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, idNum)
+                .toString()
+            val dataPath = if (dataCol >= 0) cursor.getString(dataCol) else null
+            val file = dataPath?.takeIf { it.isNotBlank() }?.let { File(it) }
+            val readableFile = file?.takeIf { it.exists() && it.canRead() }
+            val pathKey = readableFile?.absolutePath ?: contentUri
+            if (!seenPaths.add(pathKey)) continue
+
+            val name =
+              (if (nameCol >= 0) cursor.getString(nameCol) else null)
+                ?: file?.name
+                ?: "video_$idNum.mp4"
+            val size =
+              (if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L).let {
+                if (it > 0L) it else file?.length() ?: 0L
+              }
+            if (size < 2048L) continue
+            seenNameSize.add("${name.lowercase()}_$size")
+
+            val lowerPath = (dataPath ?: "").lowercase()
+            val sourceTag =
+              when {
+                lowerPath.contains("oneroom/files/download/transfer") -> "MovieBox Transfer"
+                lowerPath.contains("oneroom") || lowerPath.contains("moviebox") -> "MovieBox"
+                lowerPath.contains("ammarshare") -> "Ammarshare"
+                lowerPath.contains("download") -> "Downloads"
+                else -> "Videos"
+              }
+            val mime =
+              if (mimeCol >= 0) cursor.getString(mimeCol) ?: guessMimeType(name)
+              else guessMimeType(name)
+            val modMs =
+              if (dateCol >= 0) cursor.getLong(dateCol) * 1000L else (file?.lastModified() ?: 0L)
+            val durationMs = if (durCol >= 0) cursor.getLong(durCol).coerceAtLeast(0L) else 0L
+
+            results.add(
+              LocalMediaEntry(
+                id = "msv_${idNum}_${pathKey.hashCode()}",
+                filePath = pathKey,
+                displayName = name,
+                sizeBytes = size,
+                mimeType = mime,
+                category = ShareCategory.VIDEOS,
+                sourceTag = sourceTag,
+                modifiedMs = modMs,
+                durationMs = durationMs,
+                contentUriString = contentUri,
+              )
+            )
+            count++
+          }
+        }
+    } catch (_: Throwable) {}
+  }
+
+  private fun queryMediaStorePhotos(
+    seenPaths: HashSet<String>,
+    seenNameSize: HashSet<String>,
+    results: MutableList<LocalMediaEntry>,
+  ) {
+    try {
+      val projection =
+        arrayOf(
+          MediaStore.Images.Media._ID,
+          MediaStore.Images.Media.DISPLAY_NAME,
+          MediaStore.Images.Media.SIZE,
+          MediaStore.Images.Media.MIME_TYPE,
+          MediaStore.Images.Media.DATA,
+          MediaStore.Images.Media.DATE_MODIFIED,
+        )
+      context.contentResolver
+        .query(
+          MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+          projection,
+          null,
+          null,
+          "${MediaStore.Images.Media.DATE_MODIFIED} DESC",
+        )
+        ?.use { cursor ->
+          val idCol = cursor.getColumnIndex(MediaStore.Images.Media._ID)
+          val nameCol = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
+          val sizeCol = cursor.getColumnIndex(MediaStore.Images.Media.SIZE)
+          val mimeCol = cursor.getColumnIndex(MediaStore.Images.Media.MIME_TYPE)
+          val dataCol = cursor.getColumnIndex(MediaStore.Images.Media.DATA)
+          val dateCol = cursor.getColumnIndex(MediaStore.Images.Media.DATE_MODIFIED)
+
+          var count = 0
+          while (cursor.moveToNext() && count < 180) {
+            val idNum = if (idCol >= 0) cursor.getLong(idCol) else count.toLong()
+            val contentUri =
+              ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, idNum)
+                .toString()
+            val dataPath = if (dataCol >= 0) cursor.getString(dataCol) else null
+            val file = dataPath?.takeIf { it.isNotBlank() }?.let { File(it) }
+            val readableFile = file?.takeIf { it.exists() && it.canRead() }
+            val pathKey = readableFile?.absolutePath ?: contentUri
+            if (!seenPaths.add(pathKey)) continue
+
+            val name =
+              (if (nameCol >= 0) cursor.getString(nameCol) else null)
+                ?: file?.name
+                ?: "photo_$idNum.jpg"
+            val size =
+              (if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L).let {
+                if (it > 0L) it else file?.length() ?: 0L
+              }
+            if (size < 2048L) continue
+            seenNameSize.add("${name.lowercase()}_$size")
+
+            val lowerPath = (dataPath ?: "").lowercase()
+            val sourceTag =
+              when {
+                lowerPath.contains("ammarshare") -> "Ammarshare"
+                lowerPath.contains("oneroom") || lowerPath.contains("moviebox") -> "MovieBox"
+                lowerPath.contains("screenshot") -> "Screenshots"
+                else -> "Photos"
+              }
+            val mime =
+              if (mimeCol >= 0) cursor.getString(mimeCol) ?: guessMimeType(name)
+              else guessMimeType(name)
+            val modMs =
+              if (dateCol >= 0) cursor.getLong(dateCol) * 1000L else (file?.lastModified() ?: 0L)
+
+            results.add(
+              LocalMediaEntry(
+                id = "msi_${idNum}_${pathKey.hashCode()}",
+                filePath = pathKey,
+                displayName = name,
+                sizeBytes = size,
+                mimeType = mime,
+                category = ShareCategory.PHOTOS,
+                sourceTag = sourceTag,
+                modifiedMs = modMs,
+                durationMs = 0L,
+                contentUriString = contentUri,
+              )
+            )
+            count++
+          }
+        }
+    } catch (_: Throwable) {}
+  }
+
+  private fun walkMovieBoxDocumentTree(
+    doc: DocumentFile,
+    depth: Int,
+    maxDepth: Int,
+    seenPaths: HashSet<String>,
+    seenNameSize: HashSet<String>,
+    out: MutableList<LocalMediaEntry>,
+  ) {
+    if (depth > maxDepth || out.size >= 600) return
+    val children =
+      try {
+        doc.listFiles()
+      } catch (_: Throwable) {
+        emptyArray()
+      }
+    for (child in children) {
+      if (out.size >= 600) break
+      val name = child.name ?: continue
+      if (name.startsWith(".")) continue
+      if (child.isDirectory) {
+        if (name.equals("thumbnails", ignoreCase = true) || name.equals("cache", ignoreCase = true)) {
+          continue
+        }
+        walkMovieBoxDocumentTree(child, depth + 1, maxDepth, seenPaths, seenNameSize, out)
+      } else if (child.isFile) {
+        val len = child.length()
+        if (len < 1024L) continue
+        val uriStr = child.uri.toString()
+        if (!seenPaths.add(uriStr)) continue
+        if (!seenNameSize.add("${name.lowercase()}_$len")) continue
+
+        val lowerUri = Uri.decode(uriStr).lowercase()
+        val resolvedTag =
+          if (lowerUri.contains("/download/transfer") || lowerUri.contains("%2ftransfer")) {
+            "MovieBox Transfer"
+          } else {
+            "MovieBox"
+          }
+        val mime = child.type ?: guessMimeType(name)
+        val cat =
+          when {
+            mime.startsWith("video/") -> ShareCategory.VIDEOS
+            mime.startsWith("image/") -> ShareCategory.PHOTOS
+            name.endsWith(".apk", true) -> ShareCategory.APPS
+            // MovieBox downloads in /d/ without extension > 5 MB are almost always video payloads
+            resolvedTag == "MovieBox" && !name.contains('.') && len >= 5L * 1024L * 1024L ->
+              ShareCategory.VIDEOS
+            else -> inferCategory(name, mime, "")
+          }
+        out.add(
+          LocalMediaEntry(
+            id = "saf_${out.size}_${uriStr.hashCode()}",
+            filePath = uriStr,
+            displayName = name,
+            sizeBytes = len,
+            mimeType = mime,
+            category = cat,
+            sourceTag = resolvedTag,
+            modifiedMs = child.lastModified(),
+            durationMs = 0L,
+            contentUriString = uriStr,
+          )
+        )
+      }
+    }
+  }
 
   private fun walkLocalDirectory(
     dir: File,
@@ -360,9 +605,10 @@ class ShareRepository(private val context: Context) {
     depth: Int,
     maxDepth: Int,
     seenPaths: HashSet<String>,
+    seenNameSize: HashSet<String>,
     out: MutableList<LocalMediaEntry>,
   ) {
-    if (depth > maxDepth || out.size >= 400) return
+    if (depth > maxDepth || out.size >= 600) return
     val children =
       try {
         dir.listFiles()
@@ -371,22 +617,34 @@ class ShareRepository(private val context: Context) {
       } ?: return
 
     for (child in children) {
-      if (out.size >= 400) break
+      if (out.size >= 600) break
       val name = child.name
       if (name.startsWith(".")) continue
       if (child.isDirectory) {
         if (name.equals("thumbnails", ignoreCase = true) || name.equals("cache", ignoreCase = true)) {
           continue
         }
-        walkLocalDirectory(child, sourceTag, depth + 1, maxDepth, seenPaths, out)
+        walkLocalDirectory(child, sourceTag, depth + 1, maxDepth, seenPaths, seenNameSize, out)
       } else if (child.isFile && child.canRead()) {
         val len = child.length()
         if (len < 1024L) continue
         if (!seenPaths.add(child.absolutePath)) continue
-        val mime = guessMimeType(name)
-        val cat = inferCategory(name, mime, "")
+        seenNameSize.add("${name.lowercase()}_$len")
+
+        val lowerFull = child.absolutePath.lowercase()
         val resolvedTag =
-          if (child.absolutePath.lowercase().contains("moviebox")) "MovieBox" else sourceTag
+          when {
+            lowerFull.contains("oneroom/files/download/transfer") -> "MovieBox Transfer"
+            lowerFull.contains("oneroom") || lowerFull.contains("moviebox") -> "MovieBox"
+            else -> sourceTag
+          }
+        val mime = guessMimeType(name)
+        val cat =
+          when {
+            resolvedTag == "MovieBox" && !name.contains('.') && len >= 5L * 1024L * 1024L ->
+              ShareCategory.VIDEOS
+            else -> inferCategory(name, mime, "")
+          }
         out.add(
           LocalMediaEntry(
             id = "local_${out.size}_${child.absolutePath.hashCode()}",

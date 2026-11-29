@@ -151,7 +151,7 @@ fun TransferHubScreen(
         ) {
           Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
             Image(
-              painter = painterResource(id = R.drawable.fast_share_logo),
+              painter = painterResource(id = R.drawable.fast_share_fg),
               contentDescription = stringResource(R.string.cd_ammar_brand_logo),
               contentScale = ContentScale.Crop,
               modifier =

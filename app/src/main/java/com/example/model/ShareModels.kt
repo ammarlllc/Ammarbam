@@ -43,6 +43,8 @@ data class LocalMediaEntry(
   val category: ShareCategory,
   val sourceTag: String,
   val modifiedMs: Long,
+  val durationMs: Long = 0L,
+  val contentUriString: String? = null,
 )
 
 sealed class InstallResult {
@@ -166,5 +168,31 @@ object Formatters {
       val kbps = speedMBps * 1024.0
       String.format(java.util.Locale.US, "%.0f KB/s", kbps)
     }
+  }
+
+  fun formatDuration(durationMs: Long): String {
+    if (durationMs <= 0L) return ""
+    val totalSec = durationMs / 1000L
+    val hours = totalSec / 3600L
+    val mins = (totalSec % 3600L) / 60L
+    val secs = totalSec % 60L
+    return if (hours > 0L) {
+      String.format(java.util.Locale.US, "%02d:%02d:%02d", hours, mins, secs)
+    } else {
+      String.format(java.util.Locale.US, "%02d:%02d", mins, secs)
+    }
+  }
+
+  fun splitBytesMetric(bytes: Long): Pair<String, String> {
+    if (bytes < 1024L * 1024L) {
+      val kb = (bytes / 1024.0).coerceAtLeast(0.0)
+      return String.format(java.util.Locale.US, "%.0f", kb) to "KB"
+    }
+    val mb = bytes / (1024.0 * 1024.0)
+    if (mb < 1024.0) {
+      return String.format(java.util.Locale.US, "%.1f", mb) to "MB"
+    }
+    val gb = mb / 1024.0
+    return String.format(java.util.Locale.US, "%.2f", gb) to "GB"
   }
 }

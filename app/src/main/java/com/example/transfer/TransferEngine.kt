@@ -1,5 +1,6 @@
 package com.example.transfer
 
+import android.app.ActivityManager
 import android.content.Context
 import android.content.res.AssetFileDescriptor
 import android.net.Uri
@@ -19,14 +20,16 @@ import java.io.BufferedOutputStream
 import java.io.Closeable
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.EOFException
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
 import java.net.InetSocketAddress
-import java.net.ServerSocket
-import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.nio.channels.ServerSocketChannel
+import java.nio.channels.SocketChannel
+import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -52,6 +55,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
+data class TransferHardwareProfile(
+  val isLowRam: Boolean,
+  val maxStreams: Int,
+  val workerChunkBytes: Int,
+  val socketBufferBytes: Int,
+  val minStripeBytes: Long,
+  val maxStripeBytes: Long,
+)
+
 class TransferEngine(
   private val context: Context,
   private val repository: ShareRepository,
@@ -62,12 +74,10 @@ class TransferEngine(
     private const val MAGIC_CONTROL = 0x414D4D52 // "AMMR"
     private const val MAGIC_WORKER = 0x414D4D57  // "AMMW"
     private const val PROTOCOL_VERSION = 2
-    private const val CHUNK_SIZE = 2 * 1024 * 1024 // 2 MB zero-GC worker block
-    private const val STRIPE_SIZE = 4L * 1024L * 1024L // 4 MB parallel byte-range stripes
-    private const val SOCKET_BUFFER_SIZE = 16 * 1024 * 1024 // 16 MB TCP window
-    private const val TURBO_STREAMS = 8
     private const val IPTOS_HIGH_THROUGHPUT = 0x10
   }
+
+  private val hardwareProfile: TransferHardwareProfile by lazy { detectHardwareProfile() }
 
   private val scopeExceptionHandler =
     CoroutineExceptionHandler { _, throwable ->
@@ -85,7 +95,7 @@ class TransferEngine(
   private val _progress = MutableStateFlow(TransferProgressState())
   val progress: StateFlow<TransferProgressState> = _progress.asStateFlow()
 
-  private var serverSocket: ServerSocket? = null
+  private var serverChannel: ServerSocketChannel? = null
   private var receiverJob: Job? = null
   private var senderJob: Job? = null
   private val cancelRequested = AtomicBoolean(false)
@@ -94,6 +104,50 @@ class TransferEngine(
   private val lockGuard = Any()
   private var wifiLock: WifiManager.WifiLock? = null
   private var wakeLock: PowerManager.WakeLock? = null
+
+  fun detectHardwareProfile(): TransferHardwareProfile {
+    return try {
+      val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+      val memInfo = ActivityManager.MemoryInfo()
+      am?.getMemoryInfo(memInfo)
+      val totalMem = memInfo.totalMem
+      val isLowRamFlag = am?.isLowRamDevice == true
+      val heapMax = Runtime.getRuntime().maxMemory()
+      // Devices with <= 3.2 GB physical RAM (including all 2 GB RAM phones) or small VM heap
+      val lowRam =
+        isLowRamFlag ||
+          (totalMem in 1L..3_350_000_000L) ||
+          (heapMax in 1L..200_000_000L)
+      if (lowRam) {
+        TransferHardwareProfile(
+          isLowRam = true,
+          maxStreams = 4,
+          workerChunkBytes = 512 * 1024,
+          socketBufferBytes = 4 * 1024 * 1024,
+          minStripeBytes = 1024L * 1024L,
+          maxStripeBytes = 4L * 1024L * 1024L,
+        )
+      } else {
+        TransferHardwareProfile(
+          isLowRam = false,
+          maxStreams = 8,
+          workerChunkBytes = 1024 * 1024,
+          socketBufferBytes = 16 * 1024 * 1024,
+          minStripeBytes = 1024L * 1024L,
+          maxStripeBytes = 8L * 1024L * 1024L,
+        )
+      }
+    } catch (_: Throwable) {
+      TransferHardwareProfile(
+        isLowRam = true,
+        maxStreams = 4,
+        workerChunkBytes = 512 * 1024,
+        socketBufferBytes = 4 * 1024 * 1024,
+        minStripeBytes = 1024L * 1024L,
+        maxStripeBytes = 4L * 1024L * 1024L,
+      )
+    }
+  }
 
   private class ReceiveFileSlot(
     val fileId: Int,
@@ -210,7 +264,8 @@ class TransferEngine(
           wakeLock =
             pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FastShare:TurboWakeLock").apply {
               setReferenceCounted(false)
-              acquire(15 * 60 * 1000L)
+              // Hold up to 2 hours so multi-GB MovieBox folders complete even with screen off
+              acquire(120 * 60 * 1000L)
             }
         }
       } catch (_: Throwable) {}
@@ -233,6 +288,31 @@ class TransferEngine(
     }
   }
 
+  private fun configureSocketChannel(ch: SocketChannel, bufferSize: Int) {
+    val s = ch.socket()
+    try {
+      s.tcpNoDelay = true
+      s.receiveBufferSize = bufferSize
+      s.sendBufferSize = bufferSize
+      s.trafficClass = IPTOS_HIGH_THROUGHPUT
+      s.setPerformancePreferences(0, 1, 2)
+    } catch (_: Throwable) {}
+  }
+
+  private fun readFullyChannel(ch: SocketChannel, buf: ByteBuffer) {
+    while (buf.hasRemaining()) {
+      val n = ch.read(buf)
+      if (n < 0) throw EOFException("Unexpected stream EOF")
+    }
+  }
+
+  private fun writeFullyChannel(ch: SocketChannel, buf: ByteBuffer) {
+    while (buf.hasRemaining()) {
+      val n = ch.write(buf)
+      if (n < 0) throw IOException("Socket closed while writing")
+    }
+  }
+
   fun startReceiver(
     expectedPin: String,
     onBound: (actualPort: Int) -> Unit,
@@ -241,33 +321,36 @@ class TransferEngine(
     stopReceiver()
     cancelRequested.set(false)
     acquireTransferLocks()
+    val profile = hardwareProfile
 
     receiverJob =
       scope.launch {
         val srv =
           try {
-            ServerSocket().apply {
-              reuseAddress = true
-              receiveBufferSize = SOCKET_BUFFER_SIZE
-              setPerformancePreferences(0, 1, 2)
-              bind(InetSocketAddress(DEFAULT_PORT))
+            ServerSocketChannel.open().apply {
+              configureBlocking(true)
+              socket().reuseAddress = true
+              socket().receiveBufferSize = profile.socketBufferBytes
+              socket().setPerformancePreferences(0, 1, 2)
+              socket().bind(InetSocketAddress(DEFAULT_PORT))
             }
           } catch (_: Exception) {
-            ServerSocket().apply {
-              reuseAddress = true
-              receiveBufferSize = SOCKET_BUFFER_SIZE
-              setPerformancePreferences(0, 1, 2)
-              bind(InetSocketAddress(0))
+            ServerSocketChannel.open().apply {
+              configureBlocking(true)
+              socket().reuseAddress = true
+              socket().receiveBufferSize = profile.socketBufferBytes
+              socket().setPerformancePreferences(0, 1, 2)
+              socket().bind(InetSocketAddress(0))
             }
           }
-        val boundPort = srv.localPort
-        serverSocket = srv
+        val boundPort = srv.socket().localPort
+        serverChannel = srv
         onBound(boundPort)
 
         TransferForegroundService.start(
           context,
           "Fast Share Ready",
-          "8x Hyper-Turbo on port $boundPort • PIN $expectedPin",
+          "${profile.maxStreams}x NIO Turbo on port $boundPort • PIN $expectedPin",
         )
 
         _progress.value =
@@ -277,9 +360,9 @@ class TransferEngine(
           )
 
         try {
-          while (isActive && !srv.isClosed) {
-            val client = srv.accept()
-            launch { handleIncomingSocket(client, expectedPin, onHistoryUpdated) }
+          while (isActive && srv.isOpen) {
+            val clientChannel = srv.accept()
+            launch { handleIncomingChannel(clientChannel, expectedPin, profile, onHistoryUpdated) }
           }
         } catch (_: Exception) {
           // Server closed normally
@@ -287,33 +370,34 @@ class TransferEngine(
       }
   }
 
-  private suspend fun handleIncomingSocket(
-    socket: Socket,
+  private suspend fun handleIncomingChannel(
+    clientChannel: SocketChannel,
     expectedPin: String,
+    profile: TransferHardwareProfile,
     onHistoryUpdated: () -> Unit,
   ) {
     withContext(Dispatchers.IO) {
       try {
-        socket.tcpNoDelay = true
-        socket.receiveBufferSize = SOCKET_BUFFER_SIZE
-        socket.sendBufferSize = SOCKET_BUFFER_SIZE
-        try {
-          socket.trafficClass = IPTOS_HIGH_THROUGHPUT
-        } catch (_: Throwable) {}
-        socket.setPerformancePreferences(0, 1, 2)
+        clientChannel.configureBlocking(true)
+        configureSocketChannel(clientChannel, profile.socketBufferBytes)
 
-        val input = DataInputStream(BufferedInputStream(socket.getInputStream(), CHUNK_SIZE))
-        val output = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), 8192))
+        val magicBuf = ByteBuffer.allocate(4)
+        readFullyChannel(clientChannel, magicBuf)
+        magicBuf.flip()
+        val magic = magicBuf.int
 
-        val magic = input.readInt()
         if (magic == MAGIC_CONTROL) {
+          val sock = clientChannel.socket()
+          val input = DataInputStream(BufferedInputStream(sock.getInputStream(), 65536))
+          val output = DataOutputStream(BufferedOutputStream(sock.getOutputStream(), 8192))
+
           val version = input.readInt()
           val pin = input.readUTF()
           val senderName = input.readUTF()
           val sessionId = input.readUTF()
           val totalFiles = input.readInt()
           val totalBytes = input.readLong()
-          val streamCount = input.readInt().coerceIn(1, TURBO_STREAMS)
+          val streamCount = input.readInt().coerceIn(1, profile.maxStreams)
 
           if (
             version != PROTOCOL_VERSION ||
@@ -323,7 +407,7 @@ class TransferEngine(
             output.writeBoolean(false)
             output.writeUTF("PIN mismatch or incompatible protocol v$version")
             output.flush()
-            socket.close()
+            clientChannel.close()
             return@withContext
           }
 
@@ -373,6 +457,7 @@ class TransferEngine(
             scope.launch {
               var lastBytes = 0L
               var lastNs = System.nanoTime()
+              var lastNotifyMs = 0L
               var peakSpeed = 0.0
               while (
                 isActive &&
@@ -392,7 +477,7 @@ class TransferEngine(
                 val elapsedMs = (nowNs - session.startNs) / 1_000_000L
                 val current = _progress.value
                 if (current.status == TransferStatus.TRANSFERRING) {
-                  _progress.value =
+                  val updated =
                     current.copy(
                       currentFileName = session.currentFileName,
                       bytesTransferred = curBytes,
@@ -402,6 +487,19 @@ class TransferEngine(
                       elapsedMs = elapsedMs,
                       activeStreams = session.activeWorkers.get().coerceAtLeast(streamCount),
                     )
+                  _progress.value = updated
+
+                  val nowMs = System.currentTimeMillis()
+                  if (nowMs - lastNotifyMs >= 450L) {
+                    lastNotifyMs = nowMs
+                    val pct = (updated.progressFraction * 100f).toInt().coerceIn(0, 100)
+                    TransferForegroundService.updateProgress(
+                      context,
+                      "Receiving from ${session.peerName} ($pct%)",
+                      "${session.currentFileName} • ${com.example.model.Formatters.formatSpeed(instantMBps)}",
+                      pct,
+                    )
+                  }
                 }
               }
             }
@@ -444,20 +542,36 @@ class TransferEngine(
               errorMessage = err?.localizedMessage ?: _progress.value.errorMessage,
             )
 
+          TransferForegroundService.start(
+            context,
+            "Fast Share Ready",
+            "${profile.maxStreams}x NIO Turbo active",
+          )
+
           try {
             output.writeBoolean(doneSignal)
             output.flush()
           } catch (_: Exception) {}
         } else if (magic == MAGIC_WORKER) {
-          val sessionId = input.readUTF()
+          val lenBuf = ByteBuffer.allocate(2)
+          readFullyChannel(clientChannel, lenBuf)
+          lenBuf.flip()
+          val strLen = lenBuf.short.toInt() and 0xFFFF
+          val strBuf = ByteBuffer.allocate(strLen)
+          readFullyChannel(clientChannel, strBuf)
+          strBuf.flip()
+          val sessionBytes = ByteArray(strLen)
+          strBuf.get(sessionBytes)
+          val sessionId = String(sessionBytes, StandardCharsets.UTF_8)
+
           val session = sessions[sessionId]
           if (session == null) {
-            socket.close()
+            clientChannel.close()
             return@withContext
           }
           session.activeWorkers.incrementAndGet()
           try {
-            receiveWorkerStripes(input, session)
+            receiveWorkerStripesChannel(clientChannel, session, profile.workerChunkBytes)
           } catch (t: Throwable) {
             session.workerError.compareAndSet(null, t)
             throw t
@@ -478,24 +592,36 @@ class TransferEngine(
         }
       } finally {
         try {
-          socket.close()
+          clientChannel.close()
         } catch (_: Exception) {}
       }
     }
   }
 
-  private fun receiveWorkerStripes(input: DataInputStream, session: ReceiveSession) {
-    // Allocate a single 2 MB buffer per worker — zero per-chunk heap churn
-    val reusableBuf = ByteArray(CHUNK_SIZE)
-    val writeByteBuf = ByteBuffer.wrap(reusableBuf)
+  private fun receiveWorkerStripesChannel(
+    sockChannel: SocketChannel,
+    session: ReceiveSession,
+    workerChunkBytes: Int,
+  ) {
+    // Off-heap native DirectByteBuffer: ZERO ART/Dalvik heap allocations during transfer!
+    val directBuf = ByteBuffer.allocateDirect(workerChunkBytes)
+    val flagBuf = ByteBuffer.allocate(1)
+    val metaBuf = ByteBuffer.allocate(20) // fileId(4) + offset(8) + length(8)
 
     while (!cancelRequested.get()) {
-      val hasStripe = input.readBoolean()
+      flagBuf.clear()
+      readFullyChannel(sockChannel, flagBuf)
+      flagBuf.flip()
+      val hasStripe = flagBuf.get() != 0.toByte()
       if (!hasStripe) break
 
-      val fileId = input.readInt()
-      val offset = input.readLong()
-      val length = input.readLong()
+      metaBuf.clear()
+      readFullyChannel(sockChannel, metaBuf)
+      metaBuf.flip()
+      val fileId = metaBuf.int
+      val offset = metaBuf.long
+      val length = metaBuf.long
+
       if (fileId !in session.files.indices) {
         throw IOException("Invalid stripe fileId $fileId")
       }
@@ -507,14 +633,18 @@ class TransferEngine(
       var currentPos = offset
       var remaining = length
       while (remaining > 0L && !cancelRequested.get()) {
-        val toRead = minOf(CHUNK_SIZE.toLong(), remaining).toInt()
-        input.readFully(reusableBuf, 0, toRead)
-        writeByteBuf.clear()
-        writeByteBuf.limit(toRead)
-        target.writeAt(writeByteBuf, currentPos)
-        currentPos += toRead
-        remaining -= toRead
-        session.bytesReceived.addAndGet(toRead.toLong())
+        val toRead = minOf(workerChunkBytes.toLong(), remaining).toInt()
+        directBuf.clear()
+        directBuf.limit(toRead)
+        val n = sockChannel.read(directBuf)
+        if (n < 0) throw EOFException("Unexpected stream EOF during stripe payload")
+        if (n > 0) {
+          directBuf.flip()
+          target.writeAt(directBuf, currentPos)
+          currentPos += n
+          remaining -= n
+          session.bytesReceived.addAndGet(n.toLong())
+        }
       }
 
       if (!cancelRequested.get() && slot.bytesRemaining.addAndGet(-length) == 0L) {
@@ -551,9 +681,9 @@ class TransferEngine(
     receiverJob?.cancel()
     receiverJob = null
     try {
-      serverSocket?.close()
+      serverChannel?.close()
     } catch (_: Exception) {}
-    serverSocket = null
+    serverChannel = null
     sessions.values.forEach { it.closeAllOpenTargets() }
     sessions.clear()
     releaseTransferLocks()
@@ -577,13 +707,15 @@ class TransferEngine(
     senderJob?.cancel()
     cancelRequested.set(false)
     acquireTransferLocks()
+    val profile = hardwareProfile
 
     val estimatedTotalBytes = items.sumOf { it.sizeBytes.coerceAtLeast(0L) }
 
     TransferForegroundService.start(
       context,
       "Sending ${items.size} item(s)",
-      "8x Hyper-Turbo -> $peerDeviceName ($host)",
+      "${profile.maxStreams}x NIO Zero-Copy -> $peerDeviceName",
+      0,
     )
 
     senderJob =
@@ -595,31 +727,29 @@ class TransferEngine(
             peerName = peerDeviceName,
             totalFiles = items.size,
             totalBytes = estimatedTotalBytes,
-            activeStreams = if (turboMode) TURBO_STREAMS else 1,
+            activeStreams = if (turboMode) profile.maxStreams else 1,
           )
 
-        var controlSocket: Socket? = null
+        var controlChannel: SocketChannel? = null
         try {
           val preparedSources = prepareSources(items)
-          val tasks = buildStripeTasks(preparedSources, turboMode)
+          val initialStreams = if (turboMode) profile.maxStreams else 1
+          val tasks = buildStripeTasks(preparedSources, turboMode, initialStreams, profile)
           val totalBytes = preparedSources.sumOf { it.actualSize }
           val streamCount =
-            if (turboMode) minOf(TURBO_STREAMS, tasks.size.coerceAtLeast(1)) else 1
+            if (turboMode) minOf(profile.maxStreams, tasks.size.coerceAtLeast(1)) else 1
 
-          controlSocket =
-            Socket().apply {
-              tcpNoDelay = true
-              sendBufferSize = SOCKET_BUFFER_SIZE
-              receiveBufferSize = SOCKET_BUFFER_SIZE
-              try {
-                trafficClass = IPTOS_HIGH_THROUGHPUT
-              } catch (_: Throwable) {}
-              setPerformancePreferences(0, 1, 2)
-              connect(InetSocketAddress(host, port), 10_000)
+          controlChannel =
+            SocketChannel.open().apply {
+              configureBlocking(true)
+              configureSocketChannel(this, profile.socketBufferBytes)
+              socket().connect(InetSocketAddress(host, port), 10_000)
             }
 
-          val out = DataOutputStream(BufferedOutputStream(controlSocket.getOutputStream(), 65536))
-          val inp = DataInputStream(BufferedInputStream(controlSocket.getInputStream(), 8192))
+          val out =
+            DataOutputStream(BufferedOutputStream(controlChannel.socket().getOutputStream(), 65536))
+          val inp =
+            DataInputStream(BufferedInputStream(controlChannel.socket().getInputStream(), 8192))
 
           val sessionId = UUID.randomUUID().toString()
           out.writeInt(MAGIC_CONTROL)
@@ -663,6 +793,7 @@ class TransferEngine(
             launch {
               var lastBytes = 0L
               var lastNs = System.nanoTime()
+              var lastNotifyMs = 0L
               var peakSpeed = 0.0
               while (isActive && !cancelRequested.get() && filesDone.get() < preparedSources.size) {
                 delay(120L)
@@ -676,7 +807,7 @@ class TransferEngine(
                 lastNs = nowNs
 
                 val elapsedMs = (nowNs - startNs) / 1_000_000L
-                _progress.value =
+                val updated =
                   _progress.value.copy(
                     currentFileName = currentFileName,
                     bytesTransferred = cur,
@@ -685,6 +816,19 @@ class TransferEngine(
                     peakSpeedMBps = peakSpeed,
                     elapsedMs = elapsedMs,
                   )
+                _progress.value = updated
+
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastNotifyMs >= 450L) {
+                  lastNotifyMs = nowMs
+                  val pct = (updated.progressFraction * 100f).toInt().coerceIn(0, 100)
+                  TransferForegroundService.updateProgress(
+                    context,
+                    "Sending to $peerDeviceName ($pct%)",
+                    "$currentFileName • ${com.example.model.Formatters.formatSpeed(instantMBps)}",
+                    pct,
+                  )
+                }
               }
             }
 
@@ -697,12 +841,13 @@ class TransferEngine(
           val workers =
             (0 until streamCount).map {
               async(Dispatchers.IO) {
-                sendWorkerLoop(
+                sendWorkerLoopChannel(
                   host = host,
                   port = port,
                   sessionId = sessionId,
                   sources = preparedSources,
                   channel = taskChannel,
+                  profile = profile,
                   bytesSent = bytesSent,
                   filesDone = filesDone,
                   sentRecords = sentRecords,
@@ -746,7 +891,7 @@ class TransferEngine(
             )
         } finally {
           try {
-            controlSocket?.close()
+            controlChannel?.close()
           } catch (_: Exception) {}
           releaseTransferLocks()
           TransferForegroundService.stop(context)
@@ -782,7 +927,6 @@ class TransferEngine(
               resolvedSize = afd.length
               startOffset = afd.startOffset.coerceAtLeast(0L)
               val ch = FileInputStream(afd.fileDescriptor).channel
-              // Verify underlying FD supports positional pread (not a FIFO/socket pipe)
               val probeBuf = ByteBuffer.allocate(1)
               try {
                 if (resolvedSize == 0L || ch.read(probeBuf, startOffset) >= 0) {
@@ -830,11 +974,14 @@ class TransferEngine(
   private fun buildStripeTasks(
     sources: Array<PreparedSource>,
     turboMode: Boolean,
+    streams: Int,
+    profile: TransferHardwareProfile,
   ): List<StripeTask> {
     val tasks = ArrayList<StripeTask>(sources.size * 4)
+    val align = 512L * 1024L
     for (src in sources) {
       val size = src.actualSize
-      if (!turboMode || !src.seekable || size <= STRIPE_SIZE) {
+      if (!turboMode || !src.seekable || size <= profile.minStripeBytes) {
         tasks.add(
           StripeTask(
             fileId = src.fileId,
@@ -844,9 +991,13 @@ class TransferEngine(
           )
         )
       } else {
+        // Adapt stripe size to keep all N TCP streams busy on medium APKs and large MovieBox files
+        val rawStripe = size / (streams * 2L).coerceAtLeast(2L)
+        val aligned = ((rawStripe + align - 1L) / align) * align
+        val stripeSize = aligned.coerceIn(profile.minStripeBytes, profile.maxStripeBytes)
         var offset = 0L
         while (offset < size) {
-          val len = minOf(STRIPE_SIZE, size - offset)
+          val len = minOf(stripeSize, size - offset)
           tasks.add(
             StripeTask(
               fileId = src.fileId,
@@ -862,37 +1013,34 @@ class TransferEngine(
     return tasks
   }
 
-  private suspend fun sendWorkerLoop(
+  private suspend fun sendWorkerLoopChannel(
     host: String,
     port: Int,
     sessionId: String,
     sources: Array<PreparedSource>,
     channel: Channel<StripeTask>,
+    profile: TransferHardwareProfile,
     bytesSent: AtomicLong,
     filesDone: AtomicInteger,
     sentRecords: MutableList<TransferRecord>,
     peerName: String,
     onActiveFileChanged: (String) -> Unit,
   ) = coroutineScope {
-    val workerSocket =
-      Socket().apply {
-        tcpNoDelay = true
-        sendBufferSize = SOCKET_BUFFER_SIZE
-        receiveBufferSize = SOCKET_BUFFER_SIZE
-        try {
-          trafficClass = IPTOS_HIGH_THROUGHPUT
-        } catch (_: Throwable) {}
-        setPerformancePreferences(0, 1, 2)
-        connect(InetSocketAddress(host, port), 10_000)
+    val workerChannel =
+      SocketChannel.open().apply {
+        configureBlocking(true)
+        configureSocketChannel(this, profile.socketBufferBytes)
+        socket().connect(InetSocketAddress(host, port), 10_000)
       }
 
-    // One reusable 2 MB heap buffer per worker — zero per-chunk GC pauses
-    val reusableBuf = ByteArray(CHUNK_SIZE)
-    val readByteBuf = ByteBuffer.wrap(reusableBuf)
+    // Off-heap direct buffer fallback (when sendfile/transferTo isn't applicable on a content FD)
+    val directBuf = ByteBuffer.allocateDirect(profile.workerChunkBytes)
+    val headerBuf = ByteBuffer.allocate(21) // hasStripe(1) + fileId(4) + offset(8) + length(8)
 
     var cachedFileId = -1
     var cachedChannel: FileChannel? = null
     var cachedCloseables: List<Closeable> = emptyList()
+    var allowTransferTo = true
 
     fun closeCachedSource() {
       for (c in cachedCloseables) {
@@ -906,10 +1054,15 @@ class TransferEngine(
     }
 
     try {
-      workerSocket.use { sock ->
-        val out = DataOutputStream(BufferedOutputStream(sock.getOutputStream(), CHUNK_SIZE))
-        out.writeInt(MAGIC_WORKER)
-        out.writeUTF(sessionId)
+      workerChannel.use { sockCh ->
+        // Write MAGIC_WORKER + sessionId handshake
+        val sessionBytes = sessionId.toByteArray(StandardCharsets.UTF_8)
+        val hsBuf = ByteBuffer.allocate(6 + sessionBytes.size)
+        hsBuf.putInt(MAGIC_WORKER)
+        hsBuf.putShort(sessionBytes.size.toShort())
+        hsBuf.put(sessionBytes)
+        hsBuf.flip()
+        writeFullyChannel(sockCh, hsBuf)
 
         for (task in channel) {
           if (cancelRequested.get()) break
@@ -917,10 +1070,13 @@ class TransferEngine(
           src.startNs.compareAndSet(0L, System.nanoTime())
           onActiveFileChanged(src.item.displayName)
 
-          out.writeBoolean(true)
-          out.writeInt(task.fileId)
-          out.writeLong(task.offset)
-          out.writeLong(task.length)
+          headerBuf.clear()
+          headerBuf.put(1.toByte())
+          headerBuf.putInt(task.fileId)
+          headerBuf.putLong(task.offset)
+          headerBuf.putLong(task.length)
+          headerBuf.flip()
+          writeFullyChannel(sockCh, headerBuf)
 
           if (task.length > 0L) {
             if (task.seekable) {
@@ -930,25 +1086,48 @@ class TransferEngine(
                 cachedFileId = task.fileId
                 cachedChannel = opened.first
                 cachedCloseables = opened.second
+                allowTransferTo = true
               }
               val fileChannel = cachedChannel!!
               var currentOffset = src.startOffset + task.offset
               var remaining = task.length
               while (remaining > 0L && !cancelRequested.get()) {
-                val maxRead = minOf(CHUNK_SIZE.toLong(), remaining).toInt()
-                readByteBuf.clear()
-                readByteBuf.limit(maxRead)
-                var totalRead = 0
-                while (totalRead < maxRead) {
-                  val n = fileChannel.read(readByteBuf, currentOffset + totalRead)
-                  if (n <= 0) break
-                  totalRead += n
+                val slice = minOf(profile.workerChunkBytes.toLong(), remaining)
+                var transferredZeroCopy = 0L
+                if (allowTransferTo) {
+                  transferredZeroCopy =
+                    try {
+                      // Kernel sendfile() zero-copy directly from FileChannel to SocketChannel!
+                      fileChannel.transferTo(currentOffset, slice, sockCh)
+                    } catch (_: Throwable) {
+                      allowTransferTo = false
+                      0L
+                    }
+                  if (transferredZeroCopy <= 0L) {
+                    allowTransferTo = false
+                  }
                 }
-                if (totalRead <= 0) break
-                out.write(reusableBuf, 0, totalRead)
-                currentOffset += totalRead
-                remaining -= totalRead
-                bytesSent.addAndGet(totalRead.toLong())
+
+                if (transferredZeroCopy > 0L) {
+                  currentOffset += transferredZeroCopy
+                  remaining -= transferredZeroCopy
+                  bytesSent.addAndGet(transferredZeroCopy)
+                } else {
+                  directBuf.clear()
+                  directBuf.limit(slice.toInt())
+                  var totalRead = 0
+                  while (totalRead < slice.toInt()) {
+                    val n = fileChannel.read(directBuf, currentOffset + totalRead)
+                    if (n <= 0) break
+                    totalRead += n
+                  }
+                  if (totalRead <= 0) break
+                  directBuf.flip()
+                  writeFullyChannel(sockCh, directBuf)
+                  currentOffset += totalRead
+                  remaining -= totalRead
+                  bytesSent.addAndGet(totalRead.toLong())
+                }
               }
             } else {
               val uri =
@@ -957,13 +1136,17 @@ class TransferEngine(
               val rawIn =
                 context.contentResolver.openInputStream(uri)
                   ?: throw IllegalStateException("Cannot open ${src.item.displayName}")
+              val streamHeapBuf = ByteArray(minOf(profile.workerChunkBytes, 256 * 1024))
               rawIn.use { stream ->
                 var remaining = task.length
                 while (remaining > 0L && !cancelRequested.get()) {
-                  val maxRead = minOf(CHUNK_SIZE.toLong(), remaining).toInt()
-                  val read = stream.read(reusableBuf, 0, maxRead)
+                  val maxRead = minOf(streamHeapBuf.size.toLong(), remaining).toInt()
+                  val read = stream.read(streamHeapBuf, 0, maxRead)
                   if (read == -1) break
-                  out.write(reusableBuf, 0, read)
+                  directBuf.clear()
+                  directBuf.put(streamHeapBuf, 0, read)
+                  directBuf.flip()
+                  writeFullyChannel(sockCh, directBuf)
                   remaining -= read
                   bytesSent.addAndGet(read.toLong())
                 }
@@ -996,8 +1179,10 @@ class TransferEngine(
           }
         }
 
-        out.writeBoolean(false)
-        out.flush()
+        val endBuf = ByteBuffer.allocate(1)
+        endBuf.put(0.toByte())
+        endBuf.flip()
+        writeFullyChannel(sockCh, endBuf)
       }
     } finally {
       closeCachedSource()
@@ -1034,38 +1219,38 @@ class TransferEngine(
 
   suspend fun runTurboLoopbackBenchmark(
     payloadMb: Int = 128,
-    streams: Int = TURBO_STREAMS,
+    streams: Int = hardwareProfile.maxStreams,
   ): BenchmarkResult =
     withContext(Dispatchers.IO) {
+      val profile = hardwareProfile
+      val actualStreams = streams.coerceIn(1, profile.maxStreams)
       val totalBytes = payloadMb.toLong() * 1024L * 1024L
-      val bytesPerStream = totalBytes / streams
-      val remainderBytes = totalBytes - (bytesPerStream * streams)
+      val bytesPerStream = totalBytes / actualStreams
+      val remainderBytes = totalBytes - (bytesPerStream * actualStreams)
       val srv =
-        ServerSocket().apply {
-          reuseAddress = true
-          receiveBufferSize = SOCKET_BUFFER_SIZE
-          setPerformancePreferences(0, 1, 2)
-          bind(InetSocketAddress("127.0.0.1", 0))
+        ServerSocketChannel.open().apply {
+          configureBlocking(true)
+          socket().reuseAddress = true
+          socket().receiveBufferSize = profile.socketBufferBytes
+          socket().setPerformancePreferences(0, 1, 2)
+          socket().bind(InetSocketAddress("127.0.0.1", 0))
         }
-      val port = srv.localPort
+      val port = srv.socket().localPort
 
       val startNs = System.nanoTime()
       val receivedTotal = AtomicLong(0L)
       var peak = 0.0
 
       val serverJobs =
-        (0 until streams).map {
+        (0 until actualStreams).map {
           async(Dispatchers.IO) {
-            srv.accept().use { s ->
-              s.tcpNoDelay = true
-              s.receiveBufferSize = SOCKET_BUFFER_SIZE
-              try {
-                s.trafficClass = IPTOS_HIGH_THROUGHPUT
-              } catch (_: Throwable) {}
-              val inp = s.getInputStream()
-              val buf = ByteArray(CHUNK_SIZE)
+            srv.accept().use { ch ->
+              ch.configureBlocking(true)
+              configureSocketChannel(ch, profile.socketBufferBytes)
+              val buf = ByteBuffer.allocateDirect(profile.workerChunkBytes)
               while (true) {
-                val n = inp.read(buf)
+                buf.clear()
+                val n = ch.read(buf)
                 if (n <= 0) break
                 receivedTotal.addAndGet(n.toLong())
               }
@@ -1074,25 +1259,21 @@ class TransferEngine(
         }
 
       val clientJobs =
-        (0 until streams).map { idx ->
+        (0 until actualStreams).map { idx ->
           async(Dispatchers.IO) {
-            Socket().use { s ->
-              s.tcpNoDelay = true
-              s.sendBufferSize = SOCKET_BUFFER_SIZE
-              try {
-                s.trafficClass = IPTOS_HIGH_THROUGHPUT
-              } catch (_: Throwable) {}
-              s.setPerformancePreferences(0, 1, 2)
-              s.connect(InetSocketAddress("127.0.0.1", port), 3000)
-              val out = s.getOutputStream()
-              val chunk = ByteArray(CHUNK_SIZE) { 0x5A }
+            SocketChannel.open().use { ch ->
+              ch.configureBlocking(true)
+              configureSocketChannel(ch, profile.socketBufferBytes)
+              ch.socket().connect(InetSocketAddress("127.0.0.1", port), 3000)
+              val chunk = ByteBuffer.allocateDirect(profile.workerChunkBytes)
               var left = bytesPerStream + if (idx == 0) remainderBytes else 0L
               while (left > 0L) {
-                val toWrite = minOf(chunk.size.toLong(), left).toInt()
-                out.write(chunk, 0, toWrite)
+                val toWrite = minOf(chunk.capacity().toLong(), left).toInt()
+                chunk.position(0)
+                chunk.limit(toWrite)
+                writeFullyChannel(ch, chunk)
                 left -= toWrite
               }
-              out.flush()
             }
           }
         }
@@ -1125,7 +1306,7 @@ class TransferEngine(
         peakMBps = maxOf(peak, avgMBps),
         durationMs = durationMs,
         payloadMegabytes = payloadMb,
-        streamsUsed = streams,
+        streamsUsed = actualStreams,
       )
     }
 }

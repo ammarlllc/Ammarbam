@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -59,6 +60,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -970,6 +972,7 @@ fun ReceiveRadarScreen(
 @Composable
 fun TransferProgressOverlay(
   state: TransferProgressState,
+  localDeviceName: String = "This Phone",
   recentHistory: List<TransferRecord> = emptyList(),
   onInstallApk: (TransferRecord) -> Unit = {},
   onCancel: () -> Unit,
@@ -977,170 +980,466 @@ fun TransferProgressOverlay(
 ) {
   if (state.status == TransferStatus.IDLE || state.status == TransferStatus.LISTENING) return
 
+  var activePortalTab by remember(state.direction, state.totalFiles) { mutableStateOf(0) } // 0 = Portal, 1 = Files
+  var minimized by remember(state.status) { mutableStateOf(false) }
+
+  val isActive =
+    state.status == TransferStatus.CONNECTING || state.status == TransferStatus.TRANSFERRING
+
+  if (minimized && isActive) {
+    Box(
+      modifier = Modifier.fillMaxSize().safeDrawingPadding().padding(14.dp),
+      contentAlignment = Alignment.TopCenter,
+    ) {
+      Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = ObsidianSurfaceHigh,
+        tonalElevation = 10.dp,
+        modifier =
+          Modifier.widthIn(max = 520.dp)
+            .fillMaxWidth()
+            .border(1.5.dp, CyberCyan, RoundedCornerShape(16.dp))
+            .clickable { minimized = false }
+            .testTag("transfer_progress_card"),
+      ) {
+        Row(
+          modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          Icon(AppIcons.Bolt, contentDescription = null, tint = CyberCyan)
+          Column(modifier = Modifier.weight(1f)) {
+            Text(
+              text = "${state.currentFileName.ifBlank { "Transferring" }} (${(state.progressFraction * 100).toInt()}%)",
+              style = MaterialTheme.typography.titleSmall,
+              color = Color.White,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+              text = Formatters.formatSpeed(state.speedMBps),
+              style = MaterialTheme.typography.labelSmall,
+              color = CyberCyan,
+              fontFamily = JetBrainsMonoFamily,
+              modifier = Modifier.testTag("live_speed_text"),
+            )
+          }
+          Text(
+            text = "OPEN",
+            style = MaterialTheme.typography.labelLarge,
+            color = CyberCyan,
+            fontWeight = FontWeight.Bold,
+          )
+        }
+      }
+    }
+    return
+  }
+
+  val (metricValue, metricUnit) = Formatters.splitBytesMetric(state.bytesTransferred)
+  val isSend = state.direction == TransferDirection.SEND
+  val directionUnit = if (isSend) "Sent" else "Recv"
+  val peerLabel = state.peerName.ifBlank { "Nearby Phone" }
+
   Box(
     modifier =
       Modifier.fillMaxSize()
-        .background(ObsidianBg.copy(alpha = 0.92f))
-        .safeDrawingPadding()
-        .padding(20.dp),
-    contentAlignment = Alignment.Center,
+        .background(ObsidianBg)
+        .safeDrawingPadding(),
+    contentAlignment = Alignment.TopCenter,
   ) {
-    Surface(
-      shape = RoundedCornerShape(28.dp),
-      color = ObsidianSurfaceHigh,
-      tonalElevation = 12.dp,
-      modifier =
-        Modifier.widthIn(max = 500.dp)
-          .fillMaxWidth()
-          .border(
-            1.5.dp,
-            Brush.linearGradient(listOf(ElectricViolet, CyberCyan, CyberMagenta)),
-            RoundedCornerShape(28.dp),
-          )
-          .testTag("transfer_progress_card"),
-    ) {
-      Column(
-        modifier = Modifier.padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-      ) {
-        val statusLabel =
-          when (state.status) {
-            TransferStatus.CONNECTING -> "CONNECTING TO ${state.peerName.uppercase()}"
-            TransferStatus.TRANSFERRING ->
-              if (state.direction == TransferDirection.SEND) "SENDING TO ${state.peerName}"
-              else "RECEIVING FROM ${state.peerName}"
-            TransferStatus.COMPLETED -> "TRANSFER COMPLETE"
-            TransferStatus.FAILED -> "TRANSFER FAILED"
-            TransferStatus.CANCELLED -> "TRANSFER CANCELLED"
-            else -> ""
-          }
-
-        Surface(
-          shape = RoundedCornerShape(50),
-          color = ObsidianSurfaceHighest,
+    Column(modifier = Modifier.fillMaxSize().widthIn(max = 560.dp)) {
+      // Top Portal Bar (X button | [Portal | Files] | stream badge ring)
+      Surface(color = DeepRoyalPurple.copy(alpha = 0.72f), modifier = Modifier.fillMaxWidth()) {
+        Row(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-          Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-          ) {
+          IconButton(onClick = { if (isActive) minimized = true else onDone() }) {
             Icon(
-              imageVector =
-                when (state.status) {
-                  TransferStatus.COMPLETED -> Icons.Rounded.CheckCircle
-                  TransferStatus.FAILED, TransferStatus.CANCELLED -> AppIcons.ErrorOutline
-                  else -> AppIcons.Bolt
-                },
-              contentDescription = null,
-              tint =
-                when (state.status) {
-                  TransferStatus.COMPLETED -> EmeraldSuccess
-                  TransferStatus.FAILED -> CrimsonError
-                  else -> CyberCyan
-                },
-              modifier = Modifier.size(16.dp),
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-              text = statusLabel,
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSurface,
+              imageVector = Icons.Rounded.Close,
+              contentDescription = if (isActive) "Minimize to background" else "Close",
+              tint = Color.White,
             )
           }
-        }
 
-        // Big Speedometer Readout
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-          Text(
-            text = Formatters.formatSpeed(state.speedMBps),
-            style = MaterialTheme.typography.displayLarge,
-            fontFamily = JetBrainsMonoFamily,
-            color = CyberCyan,
-            modifier = Modifier.testTag("live_speed_text"),
-          )
-          Text(
-            text =
-              "Peak: ${Formatters.formatSpeed(state.peakSpeedMBps)} • ${state.activeStreams}x Stream • ${state.elapsedMs} ms",
-            style = MaterialTheme.typography.labelSmall,
-            color = NeonViolet,
-          )
-        }
-
-        Column(
-          modifier = Modifier.fillMaxWidth(),
-          verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+          // Center Segmented Toggle: Portal | Files
+          Surface(
+            shape = RoundedCornerShape(50),
+            color = ObsidianSurface.copy(alpha = 0.7f),
+            modifier =
+              Modifier.border(
+                1.dp,
+                CyberCyan.copy(alpha = 0.5f),
+                RoundedCornerShape(50),
+              ),
           ) {
+            Row(modifier = Modifier.padding(3.dp)) {
+              listOf("Portal", "Files").forEachIndexed { idx, label ->
+                val selected = activePortalTab == idx
+                Surface(
+                  shape = RoundedCornerShape(50),
+                  color = if (selected) ObsidianSurfaceHighest else Color.Transparent,
+                  modifier =
+                    Modifier.clip(RoundedCornerShape(50))
+                      .clickable { activePortalTab = idx },
+                ) {
+                  Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    color = if (selected) CyberCyan else Color.White.copy(alpha = 0.8f),
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 7.dp),
+                  )
+                }
+              }
+            }
+          }
+
+          // Right Circular Active-Streams Ring Badge (like Screenshot 1's ring indicator)
+          Box(modifier = Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+              val stroke = 2.5.dp.toPx()
+              drawCircle(
+                color = CyberCyan.copy(alpha = 0.25f),
+                style = Stroke(width = stroke),
+              )
+              drawArc(
+                color = CyberCyan,
+                startAngle = -90f,
+                sweepAngle = 360f * state.progressFraction.coerceAtLeast(0.18f),
+                useCenter = false,
+                style = Stroke(width = stroke, cap = StrokeCap.Round),
+              )
+            }
             Text(
-              text = state.currentFileName.ifBlank { "Preparing stream..." },
-              style = MaterialTheme.typography.bodyMedium,
-              color = MaterialTheme.colorScheme.onSurface,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis,
-              modifier = Modifier.weight(1f),
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-              text = "${state.currentFileIndex}/${state.totalFiles}",
-              style = MaterialTheme.typography.labelSmall,
+              text = "${state.activeStreams}",
+              style = MaterialTheme.typography.labelLarge,
+              fontFamily = JetBrainsMonoFamily,
+              fontWeight = FontWeight.Bold,
               color = CyberCyan,
             )
           }
+        }
+      }
 
-          LinearProgressIndicator(
-            progress = { state.progressFraction },
-            color = CyberCyan,
-            trackColor = DeepRoyalPurple.copy(alpha = 0.45f),
-            modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(6.dp)),
+      // Full-Width Animated Progress Sweep Header (Screenshot 1 signature split readout)
+      Box(
+        modifier =
+          Modifier.fillMaxWidth()
+            .background(DeepRoyalPurple.copy(alpha = 0.5f)),
+      ) {
+        // Horizontal sweep progress fill behind metrics
+        Box(
+          modifier =
+            Modifier.matchParentSize()
+        ) {
+          Box(
+            modifier =
+              Modifier.fillMaxWidth(state.progressFraction.coerceIn(0f, 1f))
+                .fillMaxHeight()
+                .background(
+                  Brush.horizontalGradient(
+                    listOf(
+                      ElectricViolet.copy(alpha = 0.65f),
+                      CyberCyan.copy(alpha = 0.55f),
+                      EmeraldSuccess.copy(alpha = 0.55f),
+                    )
+                  )
+                )
           )
+        }
 
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+        Row(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 14.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          // Left: Big Numeric MB + Stacked Unit & Direction + Live Speed
+          Column {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+              Text(
+                text = metricValue,
+                style = MaterialTheme.typography.displayLarge,
+                fontSize = 36.sp,
+                fontWeight = FontWeight.ExtraBold,
+                fontFamily = JetBrainsMonoFamily,
+                color = Color.White,
+              )
+              Spacer(modifier = Modifier.width(6.dp))
+              Column {
+                Text(
+                  text = metricUnit,
+                  style = MaterialTheme.typography.labelLarge,
+                  fontWeight = FontWeight.Bold,
+                  color = Color.White,
+                )
+                Text(
+                  text = directionUnit,
+                  style = MaterialTheme.typography.labelSmall,
+                  color = CyberCyan,
+                )
+              }
+            }
+            Text(
+              text = "${Formatters.formatSpeed(state.speedMBps)} • Peak ${Formatters.formatSpeed(state.peakSpeedMBps)}",
+              style = MaterialTheme.typography.labelSmall,
+              fontFamily = JetBrainsMonoFamily,
+              color = CyberCyan,
+              modifier = Modifier.testTag("live_speed_text"),
+            )
+          }
+
+          // Right: Big ETA Seconds Left (or Completed %)
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+              text =
+                when (state.status) {
+                  TransferStatus.COMPLETED -> "100%"
+                  TransferStatus.FAILED -> "ERR"
+                  TransferStatus.CANCELLED -> "0%"
+                  else -> "${state.etaSeconds}"
+                },
+              style = MaterialTheme.typography.displayLarge,
+              fontSize = 36.sp,
+              fontWeight = FontWeight.ExtraBold,
+              fontFamily = JetBrainsMonoFamily,
+              color =
+                if (state.status == TransferStatus.COMPLETED) EmeraldSuccess
+                else if (state.status == TransferStatus.FAILED) CrimsonError
+                else Color.White,
+            )
+            if (isActive) {
+              Spacer(modifier = Modifier.width(6.dp))
+              Column {
+                Text(
+                  text = "Sec",
+                  style = MaterialTheme.typography.labelLarge,
+                  fontWeight = FontWeight.Bold,
+                  color = Color.White,
+                )
+                Text(
+                  text = "Left",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+            }
+          }
+        }
+      }
+
+      // Main Scrollable Portal Body
+      Column(
+        modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+      ) {
+        // Centered Online / Status Pill (matching Screenshot 1)
+        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+          Surface(
+            shape = RoundedCornerShape(50),
+            color = ObsidianSurfaceHigh,
+            modifier =
+              Modifier.border(
+                1.dp,
+                when (state.status) {
+                  TransferStatus.COMPLETED -> EmeraldSuccess.copy(alpha = 0.6f)
+                  TransferStatus.FAILED -> CrimsonError.copy(alpha = 0.6f)
+                  else -> ObsidianCardBorder
+                },
+                RoundedCornerShape(50),
+              ),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Box(
+                modifier =
+                  Modifier.size(8.dp)
+                    .clip(CircleShape)
+                    .background(
+                      when (state.status) {
+                        TransferStatus.FAILED -> CrimsonError
+                        TransferStatus.CANCELLED -> AmberWarning
+                        else -> EmeraldSuccess
+                      }
+                    )
+              )
+              Text(
+                text =
+                  when (state.status) {
+                    TransferStatus.COMPLETED -> "$peerLabel transfer complete"
+                    TransferStatus.FAILED -> "Transfer failed"
+                    TransferStatus.CANCELLED -> "Transfer cancelled"
+                    else -> "$peerLabel is online"
+                  },
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+            }
+          }
+        }
+
+        // Peer Direction Header Row (Sender -> Receiver + total files & size)
+        Row(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          val senderDisplay = if (isSend) localDeviceName else peerLabel
+          val receiverDisplay = if (isSend) peerLabel else localDeviceName
+          Box(
+            modifier =
+              Modifier.size(44.dp)
+                .clip(CircleShape)
+                .background(Brush.linearGradient(listOf(ElectricViolet, CyberCyan))),
+            contentAlignment = Alignment.Center,
           ) {
             Text(
-              text =
-                "${Formatters.formatBytes(state.bytesTransferred)} / ${Formatters.formatBytes(state.totalBytes)}",
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              text = senderDisplay.take(1).uppercase(),
+              style = MaterialTheme.typography.titleMedium,
+              fontWeight = FontWeight.ExtraBold,
+              color = Color.White,
             )
+          }
+          Spacer(modifier = Modifier.width(12.dp))
+          Column(modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+              Text(
+                text = "$senderDisplay send to ",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+              Text(
+                text = receiverDisplay,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Bold,
+                color = CyberCyan,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
             Text(
               text =
-                if (state.status == TransferStatus.TRANSFERRING && state.etaSeconds > 0)
-                  "ETA ${state.etaSeconds}s"
-                else "${(state.progressFraction * 100).toInt()}%",
+                "${state.currentFileIndex}/${state.totalFiles} file(s), total ${Formatters.formatBytes(state.totalBytes)}",
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
           }
-        }
-
-        if (!state.errorMessage.isNullOrBlank()) {
-          Text(
-            text = state.errorMessage,
-            style = MaterialTheme.typography.bodyMedium,
-            color = CrimsonError,
-            textAlign = TextAlign.Center,
+          Icon(
+            imageVector = AppIcons.SwapVert,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
           )
         }
 
-        if (state.status == TransferStatus.CONNECTING || state.status == TransferStatus.TRANSFERRING) {
-          OutlinedButton(
-            onClick = onCancel,
-            shape = RoundedCornerShape(14.dp),
+        if (activePortalTab == 0) {
+          // Portal Tab: Active / Current File Card matching Screenshot 1
+          Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = ObsidianSurfaceHigh,
             modifier =
               Modifier.fillMaxWidth()
-                .minimumInteractiveComponentSize()
-                .testTag("cancel_transfer_button"),
+                .border(1.dp, ObsidianCardBorder, RoundedCornerShape(18.dp))
+                .testTag("transfer_progress_card"),
           ) {
-            Icon(Icons.Rounded.Close, contentDescription = null, tint = CrimsonError)
-            Spacer(modifier = Modifier.width(6.dp))
-            Text("Cancel Transfer", color = CrimsonError)
+            Row(
+              modifier = Modifier.padding(14.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              val isApk = state.currentFileName.endsWith(".apk", ignoreCase = true)
+              Box(
+                modifier =
+                  Modifier.size(48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(ElectricViolet.copy(alpha = 0.22f)),
+                contentAlignment = Alignment.Center,
+              ) {
+                Icon(
+                  imageVector = if (isApk) AppIcons.Apps else AppIcons.InsertDriveFile,
+                  contentDescription = null,
+                  tint = CyberCyan,
+                  modifier = Modifier.size(26.dp),
+                )
+              }
+
+              Spacer(modifier = Modifier.width(12.dp))
+
+              Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+              ) {
+                Text(
+                  text = state.currentFileName.ifBlank { "Preparing high-speed stream..." },
+                  style = MaterialTheme.typography.titleSmall,
+                  fontWeight = FontWeight.SemiBold,
+                  color = MaterialTheme.colorScheme.onSurface,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                  text =
+                    "${Formatters.formatBytes(state.bytesTransferred)} / ${Formatters.formatBytes(state.totalBytes)}",
+                  style = MaterialTheme.typography.labelSmall,
+                  fontFamily = JetBrainsMonoFamily,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                LinearProgressIndicator(
+                  progress = { state.progressFraction },
+                  color =
+                    when (state.status) {
+                      TransferStatus.FAILED -> CrimsonError
+                      TransferStatus.COMPLETED -> EmeraldSuccess
+                      else -> CyberCyan
+                    },
+                  trackColor = DeepRoyalPurple.copy(alpha = 0.45f),
+                  modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp)),
+                )
+              }
+
+              Spacer(modifier = Modifier.width(10.dp))
+
+              if (isActive) {
+                OutlinedButton(
+                  onClick = onCancel,
+                  shape = RoundedCornerShape(50),
+                  contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                  modifier =
+                    Modifier.height(36.dp).testTag("cancel_transfer_button"),
+                ) {
+                  Text(
+                    "CANCEL",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = CrimsonError,
+                  )
+                }
+              } else {
+                Icon(
+                  imageVector =
+                    if (state.status == TransferStatus.COMPLETED) Icons.Rounded.CheckCircle
+                    else AppIcons.ErrorOutline,
+                  contentDescription = null,
+                  tint =
+                    if (state.status == TransferStatus.COMPLETED) EmeraldSuccess else CrimsonError,
+                  modifier = Modifier.size(28.dp),
+                )
+              }
+            }
           }
-        } else {
+
+          if (!state.errorMessage.isNullOrBlank()) {
+            Text(
+              text = state.errorMessage,
+              style = MaterialTheme.typography.bodyMedium,
+              color = CrimsonError,
+            )
+          }
+
           val installableApk =
             if (state.status == TransferStatus.COMPLETED && state.direction == TransferDirection.RECEIVE) {
               recentHistory.take(12).firstOrNull { rec ->
@@ -1170,21 +1469,102 @@ fun TransferProgressOverlay(
               Text("Install ${installableApk.fileName}", fontWeight = FontWeight.Bold)
             }
           }
+        } else {
+          // Files Tab: Session / Recent Transfer Files
+          LazyColumn(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            items(recentHistory.take(20), key = { it.id }) { rec ->
+              Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = ObsidianSurfaceHigh,
+                modifier =
+                  Modifier.fillMaxWidth()
+                    .border(1.dp, ObsidianCardBorder.copy(alpha = 0.6f), RoundedCornerShape(14.dp)),
+              ) {
+                Row(
+                  modifier = Modifier.padding(12.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Icon(
+                    imageVector =
+                      if (rec.fileName.endsWith(".apk", true)) AppIcons.Apps
+                      else AppIcons.InsertDriveFile,
+                    contentDescription = null,
+                    tint = CyberCyan,
+                  )
+                  Spacer(modifier = Modifier.width(10.dp))
+                  Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                      text = rec.fileName,
+                      style = MaterialTheme.typography.titleSmall,
+                      color = MaterialTheme.colorScheme.onSurface,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                      text =
+                        "${Formatters.formatBytes(rec.sizeBytes)} • ${Formatters.formatSpeed(rec.speedMBps)}",
+                      style = MaterialTheme.typography.labelSmall,
+                      color = CyberCyan,
+                    )
+                  }
+                  if (rec.direction == TransferDirection.RECEIVE && rec.fileName.endsWith(".apk", true)) {
+                    TextButton(onClick = { onInstallApk(rec) }) {
+                      Text("INSTALL", color = EmeraldSuccess, fontWeight = FontWeight.Bold)
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // Bottom Sticky Action Row (History button + Full-Width Primary Pill) matching Screenshot 1
+      Surface(color = ObsidianSurfaceHigh, tonalElevation = 8.dp, modifier = Modifier.fillMaxWidth()) {
+        Row(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = ObsidianSurface,
+            modifier =
+              Modifier.size(48.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .border(1.dp, ObsidianCardBorder, RoundedCornerShape(14.dp))
+                .clickable { activePortalTab = if (activePortalTab == 0) 1 else 0 },
+          ) {
+            Box(contentAlignment = Alignment.Center) {
+              Icon(
+                imageVector = AppIcons.History,
+                contentDescription = "Toggle Files list",
+                tint = CyberCyan,
+              )
+            }
+          }
 
           Button(
-            onClick = onDone,
+            onClick = { if (isActive) minimized = true else onDone() },
             colors =
               ButtonDefaults.buttonColors(
-                containerColor = ElectricViolet,
-                contentColor = Color.White,
+                containerColor = if (isActive) CyberCyan else ElectricViolet,
+                contentColor = if (isActive) ObsidianBg else Color.White,
               ),
-            shape = RoundedCornerShape(14.dp),
+            shape = RoundedCornerShape(50),
             modifier =
-              Modifier.fillMaxWidth()
-                .minimumInteractiveComponentSize()
-                .testTag("done_transfer_button"),
+              Modifier.weight(1f)
+                .height(48.dp)
+                .testTag(if (isActive) "minimize_transfer_button" else "done_transfer_button"),
           ) {
-            Text("Done")
+            Text(
+              text = if (isActive) "CONTINUE IN BACKGROUND" else "DONE",
+              fontWeight = FontWeight.Bold,
+              letterSpacing = 0.6.sp,
+            )
           }
         }
       }

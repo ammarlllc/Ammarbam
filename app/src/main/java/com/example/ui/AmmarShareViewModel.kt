@@ -147,6 +147,9 @@ class AmmarShareViewModel(application: Application) : AndroidViewModel(applicati
   val turboMode: StateFlow<Boolean> =
     repository.turboModeFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
 
+  val movieBoxTreeUri: StateFlow<String?> =
+    repository.movieBoxTreeUriFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
   private val _installedApps = MutableStateFlow<List<InstalledAppInfo>>(emptyList())
   val installedApps: StateFlow<List<InstalledAppInfo>> = _installedApps.asStateFlow()
 
@@ -273,6 +276,17 @@ class AmmarShareViewModel(application: Application) : AndroidViewModel(applicati
     }
   }
 
+  fun saveMovieBoxTreeUri(uri: Uri?) {
+    if (uri == null) return
+    viewModelScope.launch {
+      repository.saveMovieBoxTreeUri(uri)
+      _statusBanner.value = "MovieBox folder unlocked (Download/d & transfer)"
+      refreshLocalMedia()
+    }
+  }
+
+  fun getMovieBoxInitialUri(): Uri? = repository.buildMovieBoxInitialUri()
+
   fun refreshLocalMedia() {
     if (_localMediaLoading.value) return
     viewModelScope.launch {
@@ -362,29 +376,82 @@ class AmmarShareViewModel(application: Application) : AndroidViewModel(applicati
     _selectedQueue.value = current
   }
 
-  fun toggleLocalMediaSelection(entry: LocalMediaEntry) {
+  private fun buildShareItemFromEntry(entry: LocalMediaEntry): ShareableItem {
     val itemId = "local_${entry.filePath.hashCode()}_${entry.displayName}"
+    val prefixFolder =
+      when (entry.sourceTag) {
+        "MovieBox Transfer" -> "MovieBox/transfer/"
+        "MovieBox" -> "MovieBox/"
+        else -> ""
+      }
+    val directFile =
+      if (!entry.filePath.startsWith("content://")) {
+        File(entry.filePath).takeIf { it.exists() && it.canRead() }
+      } else null
+    val resolvedUri =
+      if (directFile == null) {
+        (entry.contentUriString ?: entry.filePath.takeIf { it.startsWith("content://") })
+          ?.let { Uri.parse(it) }
+      } else null
+
+    return ShareableItem(
+      id = itemId,
+      displayName = entry.displayName,
+      relativePath = "$prefixFolder${entry.displayName}",
+      sizeBytes = entry.sizeBytes,
+      mimeType = entry.mimeType,
+      category = entry.category,
+      uri = resolvedUri,
+      localFilePath = directFile?.absolutePath,
+    )
+  }
+
+  fun toggleLocalMediaSelection(entry: LocalMediaEntry) {
+    val item = buildShareItemFromEntry(entry)
     val current = _selectedQueue.value.toMutableList()
-    val idx = current.indexOfFirst { it.id == itemId || it.localFilePath == entry.filePath }
+    val idx =
+      current.indexOfFirst {
+        it.id == item.id ||
+          (!item.localFilePath.isNullOrBlank() && it.localFilePath == item.localFilePath) ||
+          (item.uri != null && it.uri == item.uri)
+      }
     if (idx >= 0) {
       current.removeAt(idx)
     } else {
-      val prefixFolder =
-        when (entry.sourceTag) {
-          "MovieBox" -> "MovieBox/"
-          else -> ""
+      current.add(item)
+    }
+    _selectedQueue.value = current
+  }
+
+  fun setLocalMediaGroupSelected(entries: List<LocalMediaEntry>, selectAll: Boolean) {
+    if (entries.isEmpty()) return
+    val current = _selectedQueue.value.toMutableList()
+    val targetIds = entries.map { "local_${it.filePath.hashCode()}_${it.displayName}" }.toHashSet()
+    val targetPaths = entries.map { it.filePath }.toHashSet()
+
+    if (!selectAll) {
+      current.removeAll {
+        targetIds.contains(it.id) ||
+          (!it.localFilePath.isNullOrBlank() && targetPaths.contains(it.localFilePath)) ||
+          (it.uri != null && targetPaths.contains(it.uri.toString()))
+      }
+    } else {
+      val existingIds = current.map { it.id }.toHashSet()
+      val existingPaths = current.mapNotNull { it.localFilePath }.toHashSet()
+      val existingUris = current.mapNotNull { it.uri?.toString() }.toHashSet()
+      for (entry in entries) {
+        val item = buildShareItemFromEntry(entry)
+        val already =
+          existingIds.contains(item.id) ||
+            (!item.localFilePath.isNullOrBlank() && existingPaths.contains(item.localFilePath)) ||
+            (item.uri != null && existingUris.contains(item.uri.toString()))
+        if (!already) {
+          current.add(item)
+          existingIds.add(item.id)
+          item.localFilePath?.let { existingPaths.add(it) }
+          item.uri?.toString()?.let { existingUris.add(it) }
         }
-      current.add(
-        ShareableItem(
-          id = itemId,
-          displayName = entry.displayName,
-          relativePath = "$prefixFolder${entry.displayName}",
-          sizeBytes = entry.sizeBytes,
-          mimeType = entry.mimeType,
-          category = entry.category,
-          localFilePath = entry.filePath,
-        )
-      )
+      }
     }
     _selectedQueue.value = current
   }

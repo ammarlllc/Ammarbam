@@ -6,12 +6,15 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.ShareRepository
+import com.example.model.DiscoverySource
+import com.example.model.Formatters
 import com.example.model.InstalledAppInfo
 import com.example.model.ShareCategory
 import com.example.model.ShareableItem
 import com.example.model.TransferDirection
 import com.example.model.TransferRecord
 import com.example.model.TransferStatus
+import com.example.transfer.NearbyDiscoveryManager
 import com.example.transfer.TransferEngine
 import com.example.ui.PairingUriParser
 import java.io.File
@@ -166,7 +169,7 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `turbo tcp loopback benchmark transfers payload`() = runBlocking {
+  fun `turbo tcp loopback benchmark transfers payload`() = runBlocking<Unit> {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val repo = ShareRepository(context)
     val engine = TransferEngine(context, repo)
@@ -178,7 +181,7 @@ class ExampleRobolectricTest {
 
   @Test
   fun `single large file stripes across parallel tcp streams with exact byte integrity`() =
-    runBlocking {
+    runBlocking<Unit> {
       val context = ApplicationProvider.getApplicationContext<Context>()
       val repo = ShareRepository(context)
       val receiverEngine = TransferEngine(context, repo)
@@ -271,6 +274,56 @@ class ExampleRobolectricTest {
       receiverEngine.stopReceiver()
       srcFile.delete()
       savedFile.delete()
-      Unit
     }
+
+  @Test
+  fun `moviebox download d and transfer folders scan with distinct source tags`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val repo = ShareRepository(context)
+    val sandbox = File(context.cacheDir, "moviebox_sandbox_${System.currentTimeMillis()}").apply { mkdirs() }
+    val downloadDDir =
+      File(sandbox, "Android/data/com.community.oneroom/files/Download/d").apply { mkdirs() }
+    val transferDir =
+      File(sandbox, "Android/data/com.community.oneroom/files/Download/transfer").apply { mkdirs() }
+
+    val movieFile =
+      File(downloadDDir, "inception_1080p.mp4").apply { writeBytes(ByteArray(4096) { 1 }) }
+    val subtitleOrClip =
+      File(transferDir, "inception_part1.mp4").apply { writeBytes(ByteArray(4096) { 2 }) }
+
+    val entries =
+      repo.scanDirectoriesInto(
+        listOf(
+          "MovieBox" to downloadDDir,
+          "MovieBox Transfer" to transferDir,
+        )
+      )
+
+    val foundDownload = entries.firstOrNull { it.displayName == movieFile.name }
+    val foundTransfer = entries.firstOrNull { it.displayName == subtitleOrClip.name }
+    assertNotNull(foundDownload)
+    assertNotNull(foundTransfer)
+    assertEquals("MovieBox", foundDownload!!.sourceTag)
+    assertEquals("MovieBox Transfer", foundTransfer!!.sourceTag)
+    assertEquals(ShareCategory.VIDEOS, foundDownload.category)
+
+    sandbox.deleteRecursively()
+  }
+
+  @Test
+  fun `udp discovery beacon parser extracts host port pin and rejects noise`() {
+    val parsed = NearbyDiscoveryManager.parseUdpBeacon("FS_BEACON|1|Galaxy A55|48255|7391", "192.168.49.1")
+    assertNotNull(parsed)
+    assertEquals("Galaxy A55", parsed!!.name)
+    assertEquals("192.168.49.1", parsed.host)
+    assertEquals(48255, parsed.port)
+    assertEquals("7391", parsed.pin)
+    assertEquals(DiscoverySource.NSD_WIFI, parsed.source)
+
+    assertNull(NearbyDiscoveryManager.parseUdpBeacon("RANDOM_PACKET", "192.168.1.20"))
+    assertNull(NearbyDiscoveryManager.parseUdpBeacon("FS_BEACON|1|Phone|48255|1234", ""))
+
+    assertEquals("01:05", Formatters.formatDuration(65_000L))
+    assertEquals("01:02:03", Formatters.formatDuration(3_723_000L))
+  }
 }

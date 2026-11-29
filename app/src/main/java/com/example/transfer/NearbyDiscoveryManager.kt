@@ -25,13 +25,24 @@ import androidx.core.content.ContextCompat
 import androidx.core.location.LocationManagerCompat
 import com.example.model.DiscoveredDevice
 import com.example.model.DiscoverySource
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.NetworkInterface
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.random.Random
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 data class DeviceReadiness(
   val wifiEnabled: Boolean = true,
@@ -55,11 +66,35 @@ class NearbyDiscoveryManager(private val context: Context) {
 
   companion object {
     const val SERVICE_TYPE = "_ammarshare._tcp."
+    const val UDP_DISCOVERY_PORT = 48256
     private const val SERVICE_PREFIX = "AmmarShare"
     private const val DEFAULT_P2P_GO_IP = "192.168.49.1"
+    private const val BEACON_PREFIX = "FS_BEACON|1|"
+    private const val PROBE_PREFIX = "FS_PROBE|1|"
+
+    fun parseUdpBeacon(
+      raw: String,
+      sourceIp: String,
+      fallbackPort: Int = TransferEngine.DEFAULT_PORT,
+    ): DiscoveredDevice? {
+      if (!raw.startsWith(BEACON_PREFIX) || sourceIp.isBlank()) return null
+      val parts = raw.split("|")
+      val name = parts.getOrNull(2)?.trim().orEmpty().ifBlank { "Fast Share Phone" }
+      val port = parts.getOrNull(3)?.toIntOrNull()?.takeIf { it in 1..65535 } ?: fallbackPort
+      val pin = parts.getOrNull(4)?.trim().orEmpty()
+      return DiscoveredDevice(
+        id = "udp_${sourceIp}_$port",
+        name = name,
+        host = sourceIp,
+        port = port,
+        pin = pin,
+        source = DiscoverySource.NSD_WIFI,
+      )
+    }
   }
 
   private val mainHandler = Handler(Looper.getMainLooper())
+  private val discoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
   private val wifiManager: WifiManager? =
     try {
@@ -123,6 +158,17 @@ class NearbyDiscoveryManager(private val context: Context) {
   private var hotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
   private var activeHotspotCallback: ConnectivityManager.NetworkCallback? = null
   private var p2pGroupCreated = false
+
+  // Serial NSD resolver + UDP fallback beacon + MulticastLock for bulletproof peer discovery
+  private val nsdResolveQueue = ArrayDeque<NsdServiceInfo>()
+  private val nsdResolveBusy = AtomicBoolean(false)
+  private val nsdResolveLock = Any()
+  private var multicastLock: WifiManager.MulticastLock? = null
+  private var udpAdvertiserJob: Job? = null
+  private var udpAdvertiserSocket: DatagramSocket? = null
+  private var udpScannerJob: Job? = null
+  private var udpScannerSocket: DatagramSocket? = null
+  private var p2pRefreshJob: Job? = null
 
   init {
     checkReadiness()
@@ -616,8 +662,227 @@ class NearbyDiscoveryManager(private val context: Context) {
     activeHotspotCallback = null
   }
 
+  private fun acquireMulticastLock() {
+    try {
+      val lock = multicastLock
+      if (lock?.isHeld == true) return
+      val wm = wifiManager ?: return
+      multicastLock =
+        wm.createMulticastLock("FastShare:DiscoveryMulticast").apply {
+          setReferenceCounted(false)
+          acquire()
+        }
+    } catch (_: Throwable) {}
+  }
+
+  private fun releaseMulticastLock() {
+    try {
+      if (multicastLock?.isHeld == true) multicastLock?.release()
+    } catch (_: Throwable) {}
+    multicastLock = null
+  }
+
+  private fun getLocalIpv4Set(): Set<String> {
+    val set = HashSet<String>()
+    try {
+      val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+      for (ni in interfaces) {
+        if (!ni.isUp) continue
+        for (addr in ni.inetAddresses.toList()) {
+          if (addr is Inet4Address) {
+            addr.hostAddress?.let { set.add(it) }
+          }
+        }
+      }
+    } catch (_: Throwable) {}
+    return set
+  }
+
+  private fun collectProbeTargets(): List<String> {
+    val targets = LinkedHashSet<String>()
+    // 1. Standard Android Hotspot / Wi-Fi Direct Group Owner IPs
+    targets.add("192.168.49.1")
+    targets.add("192.168.43.1")
+    targets.add("192.168.137.1")
+    // 2. Current DHCP gateway IP (if joined to a phone Hotspot, receiver is the gateway!)
+    try {
+      @Suppress("DEPRECATION")
+      val gw = wifiManager?.dhcpInfo?.gateway ?: 0
+      if (gw != 0) {
+        val ip =
+          "${gw and 0xFF}.${(gw ushr 8) and 0xFF}.${(gw ushr 16) and 0xFF}.${(gw ushr 24) and 0xFF}"
+        if (ip != "0.0.0.0") targets.add(ip)
+      }
+    } catch (_: Throwable) {}
+    // 3. Interface subnet broadcast addresses
+    try {
+      val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+      for (ni in interfaces) {
+        if (!ni.isUp || ni.isLoopback) continue
+        for (ifa in ni.interfaceAddresses) {
+          val bcast = ifa.broadcast
+          if (bcast is Inet4Address) {
+            bcast.hostAddress?.let { targets.add(it) }
+          }
+        }
+      }
+    } catch (_: Throwable) {}
+    targets.add("255.255.255.255")
+    targets.add("192.168.49.255")
+    targets.add("192.168.43.255")
+    return targets.toList()
+  }
+
+  private fun startUdpBeaconAdvertiser(deviceName: String, tcpPort: Int, pin: String) {
+    stopUdpBeaconAdvertiser()
+    acquireMulticastLock()
+    val cleanName = deviceName.replace("|", "").replace(":", "").take(22).ifBlank { "FastShare" }
+    val beaconPayload =
+      "$BEACON_PREFIX$cleanName|$tcpPort|$pin".toByteArray(StandardCharsets.UTF_8)
+
+    udpAdvertiserJob =
+      discoveryScope.launch {
+        var sock: DatagramSocket? = null
+        try {
+          sock =
+            DatagramSocket(UDP_DISCOVERY_PORT).apply {
+              reuseAddress = true
+              broadcast = true
+              soTimeout = 900
+            }
+          udpAdvertiserSocket = sock
+          val recvBuf = ByteArray(512)
+          var lastBroadcastMs = 0L
+
+          while (isActive && !sock.isClosed) {
+            val now = System.currentTimeMillis()
+            if (now - lastBroadcastMs >= 900L) {
+              lastBroadcastMs = now
+              val bcastTargets = listOf("255.255.255.255", "192.168.49.255", "192.168.43.255")
+              for (host in bcastTargets) {
+                try {
+                  val pkt =
+                    DatagramPacket(
+                      beaconPayload,
+                      beaconPayload.size,
+                      InetAddress.getByName(host),
+                      UDP_DISCOVERY_PORT,
+                    )
+                  sock.send(pkt)
+                } catch (_: Throwable) {}
+              }
+            }
+
+            try {
+              val incoming = DatagramPacket(recvBuf, recvBuf.size)
+              sock.receive(incoming)
+              val msg = String(incoming.data, 0, incoming.length, StandardCharsets.UTF_8)
+              if (msg.startsWith(PROBE_PREFIX)) {
+                val reply =
+                  DatagramPacket(
+                    beaconPayload,
+                    beaconPayload.size,
+                    incoming.address,
+                    incoming.port,
+                  )
+                sock.send(reply)
+              }
+            } catch (_: Throwable) {
+              // Socket timeout — continue loop to broadcast
+            }
+          }
+        } catch (_: Throwable) {
+          // Port busy or unavailable; NSD still remains active
+        } finally {
+          try {
+            sock?.close()
+          } catch (_: Throwable) {}
+          if (udpAdvertiserSocket === sock) udpAdvertiserSocket = null
+        }
+      }
+  }
+
+  private fun stopUdpBeaconAdvertiser() {
+    udpAdvertiserJob?.cancel()
+    udpAdvertiserJob = null
+    try {
+      udpAdvertiserSocket?.close()
+    } catch (_: Throwable) {}
+    udpAdvertiserSocket = null
+  }
+
+  private fun startUdpDiscoveryScanner() {
+    stopUdpDiscoveryScanner()
+    acquireMulticastLock()
+    val probeBytes = "${PROBE_PREFIX}Sender".toByteArray(StandardCharsets.UTF_8)
+
+    udpScannerJob =
+      discoveryScope.launch {
+        var sock: DatagramSocket? = null
+        try {
+          sock =
+            DatagramSocket().apply {
+              reuseAddress = true
+              broadcast = true
+              soTimeout = 700
+            }
+          udpScannerSocket = sock
+          val recvBuf = ByteArray(1024)
+          var lastProbeMs = 0L
+
+          while (isActive && !sock.isClosed) {
+            val now = System.currentTimeMillis()
+            if (now - lastProbeMs >= 800L) {
+              lastProbeMs = now
+              for (target in collectProbeTargets()) {
+                try {
+                  val pkt =
+                    DatagramPacket(
+                      probeBytes,
+                      probeBytes.size,
+                      InetAddress.getByName(target),
+                      UDP_DISCOVERY_PORT,
+                    )
+                  sock.send(pkt)
+                } catch (_: Throwable) {}
+              }
+            }
+
+            try {
+              val incoming = DatagramPacket(recvBuf, recvBuf.size)
+              sock.receive(incoming)
+              val srcIp = incoming.address?.hostAddress ?: continue
+              if (getLocalIpv4Set().contains(srcIp) || srcIp == "127.0.0.1") continue
+              val text = String(incoming.data, 0, incoming.length, StandardCharsets.UTF_8)
+              val device = parseUdpBeacon(text, srcIp, TransferEngine.DEFAULT_PORT) ?: continue
+              upsertDevice(device)
+            } catch (_: Throwable) {
+              // Timeout — repeat probe
+            }
+          }
+        } catch (_: Throwable) {} finally {
+          try {
+            sock?.close()
+          } catch (_: Throwable) {}
+          if (udpScannerSocket === sock) udpScannerSocket = null
+        }
+      }
+  }
+
+  private fun stopUdpDiscoveryScanner() {
+    udpScannerJob?.cancel()
+    udpScannerJob = null
+    try {
+      udpScannerSocket?.close()
+    } catch (_: Throwable) {}
+    udpScannerSocket = null
+  }
+
   fun registerReceiverService(deviceName: String, port: Int, pin: String) {
     unregisterReceiverService()
+    acquireMulticastLock()
+    startUdpBeaconAdvertiser(deviceName, port, pin)
+
     val cleanName = deviceName.replace("|", "").replace(":", "").take(18).ifBlank { "Phone" }
     val serviceName = "$SERVICE_PREFIX|$cleanName|$pin"
 
@@ -650,12 +915,16 @@ class NearbyDiscoveryManager(private val context: Context) {
   }
 
   fun unregisterReceiverService() {
+    stopUdpBeaconAdvertiser()
     val listener = registrationListener
     registrationListener = null
     if (listener != null) {
       try {
         nsdManager?.unregisterService(listener)
       } catch (_: Throwable) {}
+    }
+    if (udpScannerJob == null) {
+      releaseMulticastLock()
     }
   }
 
@@ -664,6 +933,8 @@ class NearbyDiscoveryManager(private val context: Context) {
     checkReadiness()
     _discoveredDevices.value = emptyList()
     _isScanning.value = true
+    acquireMulticastLock()
+    startUdpDiscoveryScanner()
 
     val listener =
       object : NsdManager.DiscoveryListener {
@@ -674,7 +945,7 @@ class NearbyDiscoveryManager(private val context: Context) {
         override fun onServiceFound(service: NsdServiceInfo) {
           if (!service.serviceType.contains("_ammarshare")) return
           if (service.serviceName == registeredServiceName) return
-          resolveService(service)
+          enqueueNsdResolve(service)
         }
 
         override fun onServiceLost(service: NsdServiceInfo) {
@@ -684,62 +955,112 @@ class NearbyDiscoveryManager(private val context: Context) {
         }
 
         override fun onDiscoveryStopped(serviceType: String) {
-          _isScanning.value = false
+          if (udpScannerJob == null) _isScanning.value = false
         }
 
         override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
-          _isScanning.value = false
+          // Keep UDP discovery active even if mDNS NsdManager failed
         }
 
-        override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
-          _isScanning.value = false
-        }
+        override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
       }
 
     discoveryListener = listener
     try {
       nsdManager?.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
-    } catch (_: Throwable) {
-      _isScanning.value = false
-    }
-  }
-
-  @Suppress("DEPRECATION")
-  private fun resolveService(service: NsdServiceInfo) {
-    try {
-      nsdManager?.resolveService(
-        service,
-        object : NsdManager.ResolveListener {
-          override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
-
-          override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
-            val hostAddress = serviceInfo.host?.hostAddress ?: return
-            val parts = serviceInfo.serviceName.split("|")
-            val displayName = parts.getOrNull(1)?.ifBlank { "Nearby Phone" } ?: serviceInfo.serviceName
-            val pin = parts.getOrNull(2) ?: "0000"
-            val device =
-              DiscoveredDevice(
-                id = "nsd_${serviceInfo.serviceName}",
-                name = displayName,
-                host = hostAddress,
-                port = serviceInfo.port,
-                pin = pin,
-                source = DiscoverySource.NSD_WIFI,
-              )
-            upsertDevice(device)
-          }
-        },
-      )
     } catch (_: Throwable) {}
   }
 
+  private fun enqueueNsdResolve(service: NsdServiceInfo) {
+    synchronized(nsdResolveLock) {
+      if (nsdResolveQueue.none { it.serviceName == service.serviceName }) {
+        nsdResolveQueue.addLast(service)
+      }
+    }
+    pumpNsdResolveQueue()
+  }
+
+  @Suppress("DEPRECATION")
+  private fun pumpNsdResolveQueue() {
+    if (!nsdResolveBusy.compareAndSet(false, true)) return
+    val next =
+      synchronized(nsdResolveLock) {
+        if (nsdResolveQueue.isEmpty()) null else nsdResolveQueue.removeFirst()
+      }
+    if (next == null) {
+      nsdResolveBusy.set(false)
+      return
+    }
+
+    val settled = AtomicBoolean(false)
+    val timeoutTask = Runnable {
+      if (settled.compareAndSet(false, true)) {
+        nsdResolveBusy.set(false)
+        pumpNsdResolveQueue()
+      }
+    }
+    mainHandler.postDelayed(timeoutTask, 2_500L)
+
+    try {
+      nsdManager?.resolveService(
+        next,
+        object : NsdManager.ResolveListener {
+          override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+            if (settled.compareAndSet(false, true)) {
+              mainHandler.removeCallbacks(timeoutTask)
+              nsdResolveBusy.set(false)
+              pumpNsdResolveQueue()
+            }
+          }
+
+          override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
+            if (settled.compareAndSet(false, true)) {
+              mainHandler.removeCallbacks(timeoutTask)
+              val hostAddress = serviceInfo.host?.hostAddress
+              if (!hostAddress.isNullOrBlank()) {
+                val parts = serviceInfo.serviceName.split("|")
+                val displayName =
+                  parts.getOrNull(1)?.ifBlank { "Nearby Phone" } ?: serviceInfo.serviceName
+                val pin = parts.getOrNull(2) ?: "0000"
+                upsertDevice(
+                  DiscoveredDevice(
+                    id = "nsd_${serviceInfo.serviceName}",
+                    name = displayName,
+                    host = hostAddress,
+                    port = serviceInfo.port,
+                    pin = pin,
+                    source = DiscoverySource.NSD_WIFI,
+                  )
+                )
+              }
+              nsdResolveBusy.set(false)
+              pumpNsdResolveQueue()
+            }
+          }
+        },
+      )
+    } catch (_: Throwable) {
+      if (settled.compareAndSet(false, true)) {
+        mainHandler.removeCallbacks(timeoutTask)
+        nsdResolveBusy.set(false)
+        pumpNsdResolveQueue()
+      }
+    }
+  }
+
   fun stopNsdDiscovery() {
+    stopUdpDiscoveryScanner()
+    synchronized(nsdResolveLock) { nsdResolveQueue.clear() }
+    nsdResolveBusy.set(false)
     val listener = discoveryListener
     discoveryListener = null
     if (listener != null) {
       try {
         nsdManager?.stopServiceDiscovery(listener)
       } catch (_: Throwable) {}
+    }
+    if (udpAdvertiserJob == null) {
+      releaseMulticastLock()
     }
     _isScanning.value = false
   }
@@ -761,6 +1082,22 @@ class NearbyDiscoveryManager(private val context: Context) {
         return
       }
 
+    p2pRefreshJob?.cancel()
+    p2pRefreshJob =
+      discoveryScope.launch {
+        while (isActive) {
+          triggerDiscoverPeersOnce(manager, channel, allowBusyRetry = true)
+          delay(10_000L)
+        }
+      }
+  }
+
+  @SuppressLint("MissingPermission")
+  private fun triggerDiscoverPeersOnce(
+    manager: WifiP2pManager,
+    channel: WifiP2pManager.Channel,
+    allowBusyRetry: Boolean,
+  ) {
     try {
       manager.discoverPeers(
         channel,
@@ -770,12 +1107,20 @@ class NearbyDiscoveryManager(private val context: Context) {
           }
 
           override fun onFailure(reason: Int) {
-            _wifiDirectStatus.value =
-              when (reason) {
-                WifiP2pManager.P2P_UNSUPPORTED -> "Wi-Fi Direct unsupported"
-                WifiP2pManager.BUSY -> "Wi-Fi Direct busy — retry"
-                else -> "Ensure Wi-Fi & Location are ON (Code $reason)"
-              }
+            if (reason == WifiP2pManager.BUSY && allowBusyRetry) {
+              _wifiDirectStatus.value = "Refreshing Wi-Fi Direct..."
+              mainHandler.postDelayed(
+                { triggerDiscoverPeersOnce(manager, channel, allowBusyRetry = false) },
+                1500L,
+              )
+            } else {
+              _wifiDirectStatus.value =
+                when (reason) {
+                  WifiP2pManager.P2P_UNSUPPORTED -> "Wi-Fi Direct unsupported"
+                  WifiP2pManager.BUSY -> "Wi-Fi Direct busy — retry"
+                  else -> "Ensure Wi-Fi & Location are ON (Code $reason)"
+                }
+            }
           }
         },
       )
@@ -893,6 +1238,8 @@ class NearbyDiscoveryManager(private val context: Context) {
   }
 
   fun stopWifiDirect() {
+    p2pRefreshJob?.cancel()
+    p2pRefreshJob = null
     p2pReceiver?.let {
       try {
         context.unregisterReceiver(it)

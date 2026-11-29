@@ -112,6 +112,7 @@ fun AmmarShareRoot(vm: AmmarShareViewModel = viewModel()) {
   val localMedia by vm.localMedia.collectAsStateWithLifecycle()
   val localMediaLoading by vm.localMediaLoading.collectAsStateWithLifecycle()
   val hasPublicStorageAccess by vm.hasPublicStorageAccess.collectAsStateWithLifecycle()
+  val movieBoxTreeUri by vm.movieBoxTreeUri.collectAsStateWithLifecycle()
   val queuedItems by vm.selectedQueue.collectAsStateWithLifecycle()
   val discoveredDevices by vm.discoveredDevices.collectAsStateWithLifecycle()
   val isScanning by vm.isScanning.collectAsStateWithLifecycle()
@@ -350,11 +351,17 @@ fun AmmarShareRoot(vm: AmmarShareViewModel = viewModel()) {
                       localMedia = localMedia,
                       localMediaLoading = localMediaLoading,
                       hasPublicStorageAccess = hasPublicStorageAccess,
+                      hasMovieBoxSafGrant = !movieBoxTreeUri.isNullOrBlank(),
+                      movieBoxInitialUri = vm.getMovieBoxInitialUri(),
                       queuedItems = queuedItems,
                       onToggleApp = { vm.toggleAppSelection(it) },
                       onToggleLocalMedia = { vm.toggleLocalMediaSelection(it) },
+                      onSetLocalGroupSelected = { entries, selectAll ->
+                        vm.setLocalMediaGroupSelected(entries, selectAll)
+                      },
                       onRefreshLocalMedia = { vm.refreshLocalMedia() },
                       onRequestPublicStorage = requestPublicStorageAccess,
+                      onGrantMovieBoxTree = { uri -> vm.saveMovieBoxTreeUri(uri) },
                       onInstallLocalApk = { vm.installLocalApk(it) },
                       onAddMediaOrFiles = { uris, cat -> vm.addPickedMediaOrFiles(uris, cat) },
                       onAddFolder = { uri -> vm.addPickedFolder(uri) },
@@ -383,9 +390,10 @@ fun AmmarShareRoot(vm: AmmarShareViewModel = viewModel()) {
       }
     }
 
-    // Active Transfer Speedometer Overlay
+    // Active Transfer Portal & Speedometer Overlay
     TransferProgressOverlay(
       state = transferProgress,
+      localDeviceName = deviceName,
       recentHistory = history,
       onInstallApk = { vm.installHistoryApk(it) },
       onCancel = { vm.cancelTransfer() },
